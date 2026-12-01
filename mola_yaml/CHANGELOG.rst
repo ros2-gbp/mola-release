@@ -2,6 +2,9 @@
 Changelog for package mola_yaml
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+3.7.0 (2026-12-01)
+------------------
+
 3.6.0 (2026-11-20)
 ------------------
 * Resolve a file name without directory against the current directory.
