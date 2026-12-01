@@ -50,30 +50,32 @@
 #include <mrpt/ros2bridge/point_cloud2.h>
 #include <mrpt/ros2bridge/pose.h>
 #include <mrpt/ros2bridge/time.h>
+#if __has_include(<mrpt/ros2bridge/rgbd.h>)
+#include <mrpt/ros2bridge/rgbd.h>
+#define MOLA_ROS2BRIDGE_HAS_RGBD 1
+#else
+#define MOLA_ROS2BRIDGE_HAS_RGBD 0
+#endif
+#include <mrpt/ros2bridge/ros_to_mrpt_obs.h>
 #include <mrpt/system/filesystem.h>
 #include <mrpt/topography/conversions.h>
-#include <mrpt/version.h>  // For MRPT_VERSION
-
-#if MRPT_ROS2_BRIDGE_VERSION >= 0x030400
-#include <mrpt/ros2bridge/ros_to_mrpt_obs.h>
-#endif
-
-#if MRPT_VERSION < 0x020f03  // needed by the POINT_FIELD_TIMESTAMP fallback below (mrpt < 2.15.3)
-#include <mrpt/maps/CPointsMapXYZIRT.h>
-#endif
 
 // Other mrpt pkgs:
 #include <mrpt_nav_interfaces/msg/georeferencing_metadata.hpp>
 
 // ROS 2:
 #include <algorithm>
+#include <cctype>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geographic_msgs/msg/geo_pose_stamped.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/executors/single_threaded_executor.hpp>
 #include <rclcpp/node.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
 #include <set>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float32.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -610,6 +612,26 @@ void BridgeROS2::initialize_rds(const Yaml& c)
 
   MRPT_LOG_DEBUG_STREAM("Initializing with these params:\n" << cfgCopy);
 
+#if !MOLA_ROS2BRIDGE_HAS_RGBD
+  // Checked here, so it fails at start up instead of stopping the ROS node thread:
+  const auto subscribeEntries = cfg.has("subscribe") ? cfg["subscribe"] : Yaml();
+  if (subscribeEntries.isSequence())
+  {
+    for (const auto& topicItem : subscribeEntries.asSequence())
+    {
+      const auto t = mrpt::containers::yaml(topicItem);
+      // (entries with an empty topic are optional slots, skipped)
+      if (t.isMap() && t.has("msg_type") && t["msg_type"].as<std::string>() == "RGBD" &&
+          t.has("topic") && !t["topic"].as<std::string>().empty())
+      {
+        THROW_EXCEPTION(
+            "msg_type 'RGBD' needs a mrpt_libros_bridge newer than 4.2.0, but this module was "
+            "built against an older version.");
+      }
+    }
+  }
+#endif
+
   // params for ROS2->MOLA:
   YAML_LOAD_OPT(params_, base_link_frame, std::string);
   YAML_LOAD_OPT(params_, odom_frame, std::string);
@@ -736,7 +758,6 @@ void BridgeROS2::spinOnce()
   MRPT_END
 }
 
-#if MRPT_ROS2_BRIDGE_VERSION >= 0x030400
 void BridgeROS2::callbackOnPointCloud2(
     const sensor_msgs::msg::PointCloud2& o, const std::string& outSensorLabel,
     const std::optional<mrpt::poses::CPose3D>& fixedSensorPose)
@@ -766,103 +787,6 @@ void BridgeROS2::callbackOnPointCloud2(
   this->sendObservationsToFrontEnds(obs_pc);
   MRPT_END
 }
-#else
-void BridgeROS2::callbackOnPointCloud2(
-    const sensor_msgs::msg::PointCloud2& o, const std::string& outSensorLabel,
-    const std::optional<mrpt::poses::CPose3D>& fixedSensorPose)
-{
-  MRPT_START
-
-  MRPT_LOG_DEBUG_STREAM(
-      "BridgeROS2::callbackOnPointCloud2: received PointCloud2 on topic '"
-      << outSensorLabel << "' with " << o.width * o.height << " points.");
-
-  const ProfilerEntry tle(profiler_, "callbackOnPointCloud2");
-
-  const std::set<std::string> fields = mrpt::ros2bridge::extractFields(o);
-
-  mrpt::maps::CPointsMap::Ptr mapPtr;
-
-  // If we have anything apart of (x,y,z), use the generic cloud with multiple fields:
-  if (fields.size() > 3)
-  {
-    auto p = mrpt::maps::CGenericPointsMap::Create();
-    if (!mrpt::ros2bridge::fromROS(o, *p))
-    {
-      throw std::runtime_error("Error converting ros->mrpt(?)");
-    }
-
-    // Fix timestamps for Livox driver:
-    // It uses doubles for timestamps, but they are actually nanoseconds!
-#if MRPT_VERSION >= 0x020f03  // 2.15.3
-    auto* ts = p->getPointsBufferRef_float_field(mrpt::maps::CPointsMap::POINT_FIELD_TIMESTAMP);
-#elif MRPT_VERSION >= 0x020f00  // 2.15.0
-    auto* ts =
-        p->getPointsBufferRef_float_field(mrpt::maps::CPointsMapXYZIRT::POINT_FIELD_TIMESTAMP);
-#else
-    auto ts = p->getPointsBufferRef_timestamp();
-#endif
-    if (ts != nullptr && !ts->empty())
-    {
-      const auto [minIt, maxIt] = std::minmax_element(ts->begin(), ts->end());
-      const float time_span     = *maxIt - *minIt;
-      if (time_span > 1e5F)
-      {
-        // they must be nanoseconds, convert to seconds:
-        for (auto& t : *ts)
-        {
-          t *= 1e-9F;
-        }
-      }
-    }
-
-    mapPtr = p;
-  }
-  else
-  {
-    auto p = mrpt::maps::CSimplePointsMap::Create();
-    if (!mrpt::ros2bridge::fromROS(o, *p))
-    {
-      throw std::runtime_error("Error converting ros->mrpt(?)");
-    }
-
-    mapPtr = p;
-  }
-
-  auto obs_pc         = mrpt::obs::CObservationPointCloud::Create();
-  obs_pc->timestamp   = mrpt::ros2bridge::fromROS(o.header.stamp);
-  obs_pc->sensorLabel = outSensorLabel;
-  obs_pc->pointcloud  = mapPtr;
-
-  // Sensor pose wrt robot base:
-  if (fixedSensorPose)
-  {
-    // use a fixed, user-provided sensor pose:
-    obs_pc->sensorPose = fixedSensorPose.value();
-  }
-  else
-  {
-    // Get pose from tf:
-    bool ok = waitForTransform(obs_pc->sensorPose, o.header.frame_id, params_.base_link_frame);
-
-    if (!ok)
-    {
-      MRPT_LOG_THROTTLE_ERROR_FMT(
-          5.0,
-          "Could not forward ROS2 observation to MOLA due to timeout "
-          "waiting for /tf transform '%s'->'%s' for timestamp=%f.",
-          params_.base_link_frame.c_str(), o.header.frame_id.c_str(),
-          o.header.stamp.sec + o.header.stamp.nanosec * 1e-9);
-      return;
-    }
-  }
-
-  // send it out:
-  this->sendObservationsToFrontEnds(obs_pc);
-
-  MRPT_END
-}
-#endif
 
 std::optional<mola::TransformTree> BridgeROS2::transform_tree(
     const std::string& root, const std::optional<mrpt::Clock::time_point>& timestamp) const
@@ -1313,11 +1237,7 @@ void BridgeROS2::callbackOnGpsMsg(
   }
 
   auto obs = mrpt::obs::CObservationGPS::Create();
-#if MRPT_ROS2_BRIDGE_VERSION >= 0x030300
   mrpt::ros2bridge::fromROS(o, *obs);
-#else
-  THROW_EXCEPTION("Using gps_msgs requires mrpt_ros_bridge>=3.3.0");
-#endif
 
   obs->timestamp   = mrpt::ros2bridge::fromROS(o.header.stamp);
   obs->sensorPose  = sensorPose;
@@ -2750,6 +2670,10 @@ void BridgeROS2::internalAnalyzeTopicsToSubscribe(const mrpt::containers::yaml& 
           [this, output_sensor_label, fixedSensorPose](const sensor_msgs::msg::Image& o)
           { this->callbackOnImage(o, output_sensor_label, fixedSensorPose); }));
     }
+    else if (type == "RGBD")
+    {
+      internalSubscribeRgbd(topic, output_sensor_label, fixedSensorPose, qos);
+    }
     else if (type == "GpsFix")
     {
       subsGPSMsg_.emplace_back(rosNode_->create_subscription<gps_msgs::msg::GPSFix>(
@@ -2790,6 +2714,141 @@ void BridgeROS2::internalAnalyzeTopicsToSubscribe(const mrpt::containers::yaml& 
   }
 }
 
+struct BridgeROS2::RgbdSensor
+{
+#if MOLA_ROS2BRIDGE_HAS_RGBD
+  std::shared_ptr<mrpt::ros2bridge::RgbdAssembler> assembler;
+#endif
+  std::vector<rclcpp::SubscriptionBase::SharedPtr> subs;
+};
+
+void BridgeROS2::internalSubscribeRgbd(
+    [[maybe_unused]] const mrpt::containers::yaml&              entry,
+    [[maybe_unused]] const std::string&                         outSensorLabel,
+    [[maybe_unused]] const std::optional<mrpt::poses::CPose3D>& fixedSensorPose,
+    [[maybe_unused]] const rclcpp::QoS&                         qos)
+{
+#if MOLA_ROS2BRIDGE_HAS_RGBD
+  using mrpt::ros2bridge::RgbdAssembler;
+
+  auto [topics, p]  = mrpt::ros2bridge::rgbdSensorFromYaml(entry, outSensorLabel);
+  p.fixedSensorPose = fixedSensorPose;
+
+  auto s       = std::make_shared<RgbdSensor>();
+  s->assembler = std::make_shared<RgbdAssembler>(p, tf_buffer_, params_.base_link_frame);
+
+  const std::string infoTopics =
+      topics.depthCameraInfo + (p.withIntensity ? ", " + topics.intensityCameraInfo : "");
+
+  // Forwards the frames that a message completes. Never throws: an exception
+  // would stop the executor, and all other inputs. The assembler is not thread-safe: all its
+  // callbacks run in the node default (mutually exclusive) callback group.
+  const auto forward =
+      [this, a = s->assembler.get(), label = outSensorLabel, infoTopics](const auto& feed)
+  {
+    const ProfilerEntry tle(profiler_, "callbackOnRgbd");
+    try
+    {
+      const size_t noTf     = a->droppedWithoutTf();
+      const size_t unpaired = a->droppedUnpaired();
+      const size_t noInfo   = a->droppedWithoutCameraInfo();
+      for (const auto& o : feed(*a))
+      {
+        this->sendObservationsToFrontEnds(o);
+      }
+      if (a->droppedWithoutCameraInfo() != noInfo)
+      {
+        MRPT_LOG_THROTTLE_WARN_FMT(
+            5.0, "RGB-D sensor '%s': %zu image(s) dropped before their camera_info (%s) arrived.",
+            label.c_str(), a->droppedWithoutCameraInfo(), infoTopics.c_str());
+      }
+      if (a->droppedWithoutTf() != noTf)
+      {
+        MRPT_LOG_THROTTLE_WARN_FMT(
+            5.0, "RGB-D sensor '%s': %zu frame(s) dropped without /tf: %s", label.c_str(),
+            a->droppedWithoutTf(), a->lastTfError().c_str());
+      }
+      if (a->droppedUnpaired() != unpaired)
+      {
+        MRPT_LOG_THROTTLE_WARN_FMT(
+            5.0,
+            "RGB-D sensor '%s': %zu image(s) dropped without a depth/intensity counterpart "
+            "within max_time_offset (the last one's closest was %.1f ms away).",
+            label.c_str(), a->droppedUnpaired(), 1e3 * a->lastEvictedClosestDt());
+      }
+    }
+    catch (const std::exception& e)
+    {
+      MRPT_LOG_THROTTLE_ERROR_FMT(5.0, "Dropping RGB-D frame of '%s': %s", label.c_str(), e.what());
+    }
+  };
+
+  const auto subscribeImage = [&](const std::string& topic, bool isDepth)
+  {
+    if (mrpt::ros2bridge::isCompressedImageTopic(topic))
+    {
+      s->subs.push_back(rosNode_->create_subscription<sensor_msgs::msg::CompressedImage>(
+          topic, qos,
+          [forward, isDepth](const sensor_msgs::msg::CompressedImage& m)
+          {
+            forward([&](RgbdAssembler& a)
+                    { return isDepth ? a.onDepthImage(m) : a.onIntensityImage(m); });
+          }));
+    }
+    else
+    {
+      s->subs.push_back(rosNode_->create_subscription<sensor_msgs::msg::Image>(
+          topic, qos,
+          [forward, isDepth](const sensor_msgs::msg::Image& m)
+          {
+            forward([&](RgbdAssembler& a)
+                    { return isDepth ? a.onDepthImage(m) : a.onIntensityImage(m); });
+          }));
+    }
+  };
+  const auto subscribeInfo = [&](const std::string& topic, bool isDepth)
+  {
+    s->subs.push_back(rosNode_->create_subscription<sensor_msgs::msg::CameraInfo>(
+        topic, qos,
+        [forward, isDepth](const sensor_msgs::msg::CameraInfo& m)
+        {
+          forward(
+              [&](RgbdAssembler& a)
+              {
+                if (isDepth)
+                {
+                  a.onDepthCameraInfo(m);
+                }
+                else
+                {
+                  a.onIntensityCameraInfo(m);
+                }
+                return RgbdAssembler::Obs{};
+              });
+        }));
+  };
+
+  subscribeImage(topics.depth, true);
+  subscribeInfo(topics.depthCameraInfo, true);
+  if (p.withIntensity)
+  {
+    subscribeImage(topics.intensity, false);
+    subscribeInfo(topics.intensityCameraInfo, false);
+  }
+  rgbdSensors_.push_back(s);
+
+  MRPT_LOG_INFO_STREAM(
+      "RGB-D sensor '" << outSensorLabel << "': depth='" << topics.depth << "' ("
+                       << topics.depthCameraInfo << ")"
+                       << (p.withIntensity ? ", intensity='" + topics.intensity + "' (" +
+                                                 topics.intensityCameraInfo + ")"
+                                           : std::string(", no intensity")));
+#else
+  // Unreachable: rejected by initialize_rds().
+  THROW_EXCEPTION_FMT("msg_type 'RGBD' (sensor '%s') is not supported.", outSensorLabel.c_str());
+#endif
+}
+
 void BridgeROS2::publishStaticTFs()
 {
   if (params_.base_footprint_frame.empty())
@@ -2827,6 +2886,21 @@ std::string module_name_to_valid_topic(const std::string& s)
 
   return s.substr(lastPos + 1);
 }
+
+/// 'Foo:alive' -> 'Foo_alive': replaces characters not allowed in ROS topic
+/// names, since creating a publisher for an invalid name throws.
+std::string diagnostics_label_to_valid_topic(const std::string& s)
+{
+  std::string ret = s;
+  for (auto& c : ret)
+  {
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '/')
+    {
+      c = '_';
+    }
+  }
+  return ret;
+}
 }  // namespace
 
 void BridgeROS2::publishDiagnostics()
@@ -2846,7 +2920,7 @@ void BridgeROS2::publishDiagnostics()
 
     for (const auto& diag : diagnosticsMsgs)
     {
-      const std::string topic = topicPrefix + diag.label;
+      const std::string topic = topicPrefix + diagnostics_label_to_valid_topic(diag.label);
 
       // TODO: No way to embed this in std_msgs (!): diag.timestamp;
 
@@ -2887,6 +2961,13 @@ void BridgeROS2::publishDiagnostics()
         auto                   pubDiag = get_publisher<std_msgs::msg::Float32>(topic, qos);
         std_msgs::msg::Float32 msg;
         msg.data = static_cast<float>(*valInt);
+        pubDiag->publish(msg);
+      }
+      else if (const auto* valBool = std::any_cast<bool>(&diag.value); valBool)
+      {
+        auto                pubDiag = get_publisher<std_msgs::msg::Bool>(topic, qos);
+        std_msgs::msg::Bool msg;
+        msg.data = *valBool;
         pubDiag->publish(msg);
       }
       else
