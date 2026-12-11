@@ -52,9 +52,16 @@ TITLE_OVERRIDES = {
     "rosbag2": "ROS 2 bags",
     "ouster": "Ouster sensors (live)",
     "fomo": "FoMo",
+    "mcd": "MCD (Multi-Campus Dataset)",
     "ntu-viral": "NTU-VIRAL",
+    "odyssey": "Odyssey",
     "vbr": "VBR",
 }
+
+
+def dataset_title(name):
+    """The page title of a profile: its override, else the name in title case."""
+    return TITLE_OVERRIDES.get(name, name.replace("-", " ").title())
 
 
 def strip_comment_block(lines):
@@ -268,7 +275,7 @@ def base_dir_note(usage_lines):
 
 
 def generate_page(name, prof, wrappers):
-    title = TITLE_OVERRIDES.get(name, name)
+    title = dataset_title(name)
     out = []
     out.append(f".. _dataset_{name.replace('-', '_')}:")
     out.append("")
@@ -406,7 +413,7 @@ def generate_index(names, profs):
     out.append("   * - Dataset")
     out.append("     - What it is")
     for n in names:
-        title = TITLE_OVERRIDES.get(n, n)
+        title = dataset_title(n)
         out.append(f"   * - :ref:`{title} <dataset_{n.replace('-', '_')}>`")
         out.append(f"     - {first_paragraph(profs[n]['header'])}")
     out.append("")
