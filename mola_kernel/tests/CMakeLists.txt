@@ -22,6 +22,13 @@ mola_add_test(
 )
 
 mola_add_test(
+  TARGET  test-georeferencing
+  SOURCES test_georeferencing.cpp
+  LINK_LIBRARIES
+    mola::mola_kernel
+)
+
+mola_add_test(
   TARGET  test-log-hub
   SOURCES test_log_hub.cpp
   LINK_LIBRARIES
@@ -52,6 +59,13 @@ mola_add_test(
 mola_add_test(
   TARGET  test-lidar-beam-correction
   SOURCES test_lidar_beam_correction.cpp
+  LINK_LIBRARIES
+    mola::mola_kernel
+)
+
+mola_add_test(
+  TARGET  test-offline-replay
+  SOURCES test_offline_replay.cpp
   LINK_LIBRARIES
     mola::mola_kernel
 )

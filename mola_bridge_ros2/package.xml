@@ -5,7 +5,7 @@
 -->
 <package format="3">
   <name>mola_bridge_ros2</name>
-  <version>3.8.0</version>
+  <version>3.9.0</version>
   <description>Bidirectional bridge ROS2-MOLA</description>
 
   <maintainer email="joseluisblancoc@gmail.com">Jose-Luis Blanco-Claraco</maintainer>
@@ -39,6 +39,7 @@
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
   <depend>tf2</depend>
+  <depend>tf2_ros</depend>
   <depend>tf2_geometry_msgs</depend>
 
   <test_depend>ament_lint_auto</test_depend>
