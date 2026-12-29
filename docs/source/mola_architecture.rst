@@ -86,3 +86,79 @@ Hence, when writing a module:
 - **Only** rely on the timestamps of the input observations. Every input is a
   class derived from ``mrpt::obs::CObservation``, whose ``timestamp`` field is
   the time at which the data was captured.
+
+|
+
+.. _concept_offline_replay:
+
+Offline replay: writing modules that can run offline
+------------------------------------------------------
+
+The offline command-line tools (e.g. ``mola-lidar-odometry-cli``,
+``mola-dlio-cli`` or ``mola-lidar-odometry-cli-kiss``) do not run a MOLA system
+in real time: they replay a dataset as fast as the modules allow, without
+dropping any input, so that two runs over the same data give the same result.
+They all use the same driver, ``mola::OfflineReplay``
+(``mola_kernel/utils/OfflineReplay.h``), which, for each dataset entry:
+
+1. delivers its observations to each consumer (``mola::RawDataConsumer``), consumer by
+   consumer, each one getting what its *selector* picks from the entry (by default, all of
+   them, in order);
+2. waits until every module that processes its input in the background reports it is idle;
+3. moves on to the next entry, which was already read (and its lazy-load data loaded) on a
+   background thread.
+
+At the end of the input, it tells those modules that no more input will come.
+``mola-cli --offline-replay`` runs a whole MOLA system from its launch files in
+the same way, see :ref:`mola_cli_offline_replay`.
+
+A module whose ``onNewObservation()`` only returns once the input has been fully
+processed needs nothing else. A module that queues its input to its own threads
+(or leaves it for its ``spinOnce()``) implements the optional mix-in
+``mola::BusyStatusProvider`` (``mola_kernel/interfaces/BusyStatusProvider.h``)
+and follows these rules:
+
+- Never block inside ``onNewObservation()`` waiting for input that has not arrived
+  yet: hold it back and retry when more input comes. The driver waits for the
+  module to be idle before sending that input, so blocking would deadlock.
+- ``isBusy()`` is true while there is accepted input the module can still finish
+  **without receiving more input**. Input held back waiting for other input
+  (e.g. a LiDAR scan waiting for the IMU readings covering its time span) does
+  not count.
+- ``onEndOfInput()``: no more input will come; process everything held back. It
+  may return before that work finishes: the driver then waits for ``isBusy()``
+  to become false. It may be called more than once, since a module flushed
+  later can still send it input: each call processes what is held back then.
+- Results must depend only on the input sequence: no wall-clock decisions
+  (timeouts, rates) in the processing path.
+
+.. code-block:: cpp
+
+    class MyFrontEnd : public mola::FrontEndBase, public mola::BusyStatusProvider
+    {
+       public:
+        void onNewObservation(const mrpt::obs::CObservation::ConstPtr& o) override;  // queues work
+        bool isBusy() const override;   // queued or running work, not held-back input
+        void onEndOfInput() override;   // process what is held back
+    };
+
+Modules that implement it already: ``mola::LidarOdometry``, ``mola::DlioOdometry``,
+``mola::EllipseLioOdometry``, and every filter (``mola::FilterBase``, which filters one
+observation at a time on a worker thread). To build against MOLA 3.8.0 or older too,
+which lack this interface, check for its header with
+``__has_include(<mola_kernel/interfaces/BusyStatusProvider.h>)``.
+
+Using the driver from a program:
+
+.. code-block:: cpp
+
+    mola::OfflineReplay replay;
+    replay.add_source(dataset);           // any mola::OfflineDatasetSource
+    replay.add_consumer(frontEnd.get());  // all observations of each entry
+    replay.add_consumer(other.get(),      // only one observation per entry
+        mola::select_first_of_classes({CLASS_ID(mrpt::obs::CObservationPointCloud)}));
+    replay.after_step = [&](const mola::ReplayStep& step) {
+        // Runs once all modules are done with this entry. Return false to stop.
+        return true;
+    };
+    replay.run();
