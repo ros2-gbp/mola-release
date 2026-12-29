@@ -27,6 +27,11 @@ import os
 import re
 import sys
 
+# Optional "Published results" section of a dataset page: <name>.rst.inc here.
+RESULTS_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "source", "dataset-results"
+)
+
 GITHUB_PROFILE_URL = (
     "https://github.com/MOLAorg/mola_lidar_odometry/blob/develop/"
     "scripts/lib/profiles/{name}.sh"
@@ -287,6 +292,15 @@ def generate_page(name, prof, wrappers):
     if prof["header"]:
         emit_text(prof["header"], out)
 
+    # Results published for this dataset, written by hand: they are not
+    # something a profile can know.
+    if os.path.exists(os.path.join(RESULTS_DIR, f"{name}.rst.inc")):
+        out.append("Published results")
+        out.append("-----------------")
+        out.append("")
+        out.append(f".. include:: /dataset-results/{name}.rst.inc")
+        out.append("")
+
     operand = usage_operand(prof["usage"])
 
     gui = [w for w in wrappers if w[1] == "gui"]
@@ -312,6 +326,22 @@ def generate_page(name, prof, wrappers):
         out.append("")
         for w, _, presets in cli:
             out.append(f"   {w} {operand}".rstrip())
+        out.append("")
+
+    # Offline replay needs an offline dataset source: the profiles without an
+    # offline CLI wrapper read live sensors, which mola-cli rejects in that mode.
+    if gui and cli:
+        out.append(
+            "With the 3D GUI, but processing every scan, in order, like the "
+            "offline run (:ref:`offline replay <mola_cli_offline_replay>`, with "
+            "MOLA and mola_lidar_odometry newer than 3.8.0):"
+        )
+        out.append("")
+        out.append(".. code-block:: bash")
+        out.append("")
+        args = re.sub(r"\s*\[additional flags\]\s*$", "", operand)
+        for w, _, presets in gui:
+            out.append("   " + " ".join(x for x in (w, args, "--offline-replay") if x))
         out.append("")
 
     if not gui and not cli:
