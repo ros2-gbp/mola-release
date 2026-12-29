@@ -1,3 +1,5 @@
+:html_title: ROS 2 topics, /tf frames (REP-105) and services
+
 .. _mola_ros2api:
 
 ======================
@@ -143,6 +145,11 @@ These are the topics of a typical MOLA-LO system:
    * - ``<method>/geo_pose``
      - ``geographic_msgs/GeoPoseStamped``
      - The pose in latitude, longitude and height, once the geo-reference is known.
+   * - ``<method>/geo_fix``
+     - ``sensor_msgs/NavSatFix``
+     - The same position, with its ENU covariance (localization plus geo-reference
+       uncertainty, jointly estimated if the source provides it), for map viewers (e.g. the
+       Foxglove Map panel).
    * - ``<method>/geo_ref_metadata``
      - ``mrpt_nav_interfaces/GeoreferencingMetadata``
      - The geo-reference (transient local QoS): ``lidar_odometry/...`` for a loaded
@@ -180,6 +187,39 @@ What MOLA prints to the terminal is not affected.
 
 Published ``/tf`` frames
 ------------------------
+
+.. _mola_ros2_rep105_primer:
+
+REP-105 in short: ``map``, ``odom`` and ``base_link``
+=====================================================
+`REP-105 <https://www.ros.org/reps/rep-0105.html>`_ is the ROS convention for the frames
+of a mobile robot, chained as ``map → odom → base_link``:
+
+- ``odom → base_link`` comes from an odometry source, normally wheel encoders. It changes
+  smoothly, so it is safe for local control, but it drifts without bound.
+- ``map → odom`` comes from a localization or SLAM module. It removes that drift, so the
+  robot pose in ``map`` may jump when a correction arrives.
+- A frame has only one parent in ``/tf``. A localization module that estimates
+  ``map → base_link`` therefore publishes ``map → odom``, composing out the current
+  ``odom → base_link``.
+
+With MOLA-LO, the launch argument ``publish_localization_following_rep105`` (default ``True``)
+chooses between both ways:
+
+- Your robot publishes ``odom → base_link`` (e.g. wheel odometry): keep the default.
+  MOLA-LO publishes ``map → odom`` (case A below). Start the odometry before MOLA-LO, or
+  within a few seconds: if the ``odom`` frame is still missing from ``/tf`` that long after
+  the first localization result (bridge parameter ``rep105_missing_odom_fallback_timeout``,
+  5 s by default, ``0`` disables it), recent versions switch to ``map → base_link`` with the
+  next localization result, for the rest of the run, and an odometry started later would
+  give ``base_link`` a second parent.
+- There is no such odometry, e.g. a handheld scanner, a drone or a LiDAR on its own: set it
+  to ``False``, so MOLA-LO publishes ``map → base_link`` (case B below) without waiting
+  for an ``odom`` frame.
+- To fuse several odometry sources (wheels, LiDAR, IMU, GNSS), see case C below.
+
+Frames in each MOLA configuration
+=================================
 The frames of reference (``frame_id`` values) at work when using MOLA depend on
 your system configuration:
 
@@ -280,7 +320,10 @@ Definition of the frames above:
   we have reference geodetic coordinates (latitude and longitude). Different maps built in the same zone
   will surely have different ``enu`` frames, since it is defined by collected GNSS measurements.
 - ``utm``: The origin of the `UTM zone <https://en.wikipedia.org/wiki/Universal_Transverse_Mercator_coordinate_system>`_
-  in which ``enu`` falls. Unlike ``enu``, it is **independent** of the trajectory followed while building the map.
+  in which ``enu`` falls, with heights as ``z``. Unlike ``enu``, it is **independent** of the trajectory followed while building the map.
+  Its ``x``/``y`` axes are those of the UTM grid, which are not exactly East/North: ``enu -> utm`` includes a yaw,
+  the grid convergence (zero on the central meridian of the zone, up to a few degrees away from it). Grid distances
+  also differ from true ones by the projection scale factor (below 0.1%), which ``tf`` cannot represent.
 
 |
 
