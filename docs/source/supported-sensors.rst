@@ -80,8 +80,12 @@ commands, and every tuned default with the reasoning behind it), is in
     # The same sequence, offline and as fast as the machine allows:
     mola-lo-cli-mulran KAIST01 --output-tum-path mulran-kaist01.tum
 
+    # With the GUI, but processing every scan, in order, like the offline run:
+    mola-lo-gui-mulran KAIST01 --offline-replay
+
 Every launcher prints its own usage, including the dataset-specific
-environment variables it honors, when run with no arguments.
+environment variables it honors, when run with no arguments. For
+``--offline-replay``, see :ref:`mola_cli_offline_replay`.
 
 .. seealso::
    :ref:`Launching MOLA-LO <launching_mola_lo>` for the full reference, and
@@ -145,7 +149,8 @@ options, including what to do when your bag has no ``/tf``.
 Any MOLA data source can correct the elevation angle of the beams of a
 spinning LiDAR while its point clouds are read, so every consumer (odometry
 modules, the GUI, an exported rawlog) gets corrected points, with no need for a
-corrected copy of the recording. It is **off by default**.
+corrected copy of the recording. It is **off by default**. To measure the correction
+of your LiDAR, see the :ref:`LiDAR vertical bend check <lidar-vertical-bend-check-online>`.
 
 Corrections are defined per sensor, in the common parameters of the data
 source module:
