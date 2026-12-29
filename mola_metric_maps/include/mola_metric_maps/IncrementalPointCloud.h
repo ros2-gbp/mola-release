@@ -34,10 +34,12 @@
 #include <mrpt/math/CMatrixFixed.h>
 #include <mrpt/math/TPoint3D.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -104,6 +106,11 @@ class IncrementalKDTree;
  * recycled. Views of the live set only (visualization, serialization,
  * `getAsSimplePointsMap()`) are compacted on the fly.
  *
+ * Which free slot a new point takes is not specified. So, once points have been
+ * removed, the order of the points, in the map and in a file saved from it, may
+ * change from one version of this library to another, and so may the point that a
+ * search returns among several ones at exactly the same distance.
+ *
  * Reclaimed slots are blanked to NaN rather than left holding the evicted
  * point's coordinates, so that generic code walking the inherited `CPointsMap`
  * buffers (notably `insertAnotherMap()`, used to copy map layers out for
@@ -111,6 +118,10 @@ class IncrementalKDTree;
  * k-d tree, slots of points that are tombstoned but not reclaimed yet do still
  * hold their coordinates; that fraction is bounded by
  * `TCreationOptions::alpha_deleted`.
+ *
+ * Points with a NaN or infinite coordinate are never part of the map, whatever
+ * the index: insertObservation() drops them, and those added in any other way
+ * have a storage slot but are not indexed.
  *
  * ## The inherited static k-d tree is disabled
  * `CPointsMap` also carries the cached, rebuilt-from-scratch index of
@@ -381,9 +392,14 @@ class IncrementalPointCloud : public mrpt::maps::CGenericPointsMap,
      */
     float alpha_deleted = 0.5f;
 
-    /** If !=0, pre-allocate storage for this many points. Recommended together
-     *  with `async_rebuild`, since it avoids reallocating the coordinate
-     *  buffers the background worker reads.
+    /** If !=0, reserve room for this many points (coordinates, fields and
+     *  covariances, and what the index usually needs for them), so that these
+     *  buffers are not copied to grow in the middle of an insertion. Better too
+     *  large than too small: the memory is only taken as it is used, so until
+     *  then it costs just address space, some 120 bytes per point with the usual
+     *  fields of a LiDAR, and the time of an insertion does not depend on it.
+     *  Recommended together with `async_rebuild`, since the background worker
+     *  reads the coordinate buffers.
      */
     uint64_t reserve_points = 0;
 
@@ -439,6 +455,46 @@ class IncrementalPointCloud : public mrpt::maps::CGenericPointsMap,
      *  squared metric units. Same semantics as the option of the same name on
      *  KeyframePointCloudMap. */
     double plane_regularization_lambda = 1e-3;
+
+    /** How the direction of a cov-to-cov pair, the one along which it holds the
+     *  pose, is chosen. If `true`, it is the normal of the plane that best fits
+     *  the neighbors of both points together, each side counting as much as its
+     *  own flatness allows. If `false`, it comes from the sum of the covariances
+     *  of both points, as in GICP: halfway between their normals, even if one of
+     *  them is much worse known than the other.
+     *
+     *  Only the direction changes: the pair keeps the eigenvalues of its
+     *  information matrix. It needs plane regularization, with a
+     *  `plane_regularization_lambda` between 0 and 1, the same in both maps, and
+     *  this option enabled in both. Otherwise, or if any of the points has no
+     *  plane, the pair is as in GICP.
+     */
+    bool joint_pair_direction = true;
+
+    /** Path [m] that the sensor must travel, since a surface was first seen, for
+     *  its points to count as any other in `nn_search_cov2cov()`; 0 (default)
+     *  disables it.
+     *
+     *  A surface that has just appeared was placed in the map with the last
+     *  poses, so pairing with it says that the sensor does not move with respect
+     *  to them. This also holds for what moves along with the sensor, such as a
+     *  person walking next to it. If such pairs are fewer than the others, they
+     *  are given a negligible weight. Otherwise their weight grows with their
+     *  share, up to a full one if there is nothing else.
+     *
+     *  A map point is new if it was inserted less than this path ago, and there
+     *  is no older one within this same distance of the query point. A good value
+     *  is twice the width of the robust kernel for a pair of planes, 0.22 m with
+     *  the usual ones. Points of unknown age are never new: those of a map that
+     *  was loaded or copied, and those inserted before any observation with a
+     *  robot pose.
+     *
+     *  @note The negligible weight makes the covariance of these pairs very large.
+     *  A registration covariance that adds up those of its pairs, as the `Censi3D`
+     *  method of mp2p_icp does, needs an upper bound for them: its
+     *  `max_pair_sigma` parameter.
+     */
+    double new_surface_path = 0;
 
     /** Master switch of the view-direction filter: `false` disables it,
      *  whatever `view_direction_filter` says. Same option as in
@@ -549,6 +605,19 @@ class IncrementalPointCloud : public mrpt::maps::CGenericPointsMap,
 
   /// Per-point, plane-regularized covariance cache, in this map's frame.
   mutable std::vector<mrpt::math::CMatrixFloat33> cov_;
+
+  /// The neighbors of a point, for joint_pair_direction. In this map's frame.
+  struct NeighborhoodShape
+  {
+    /// Upper triangle, by rows, of their covariance over the variance of their noise.
+    std::array<float, 6> spread = {};
+    /// Zero if there is no plane.
+    std::array<float, 3> normal = {};
+  };
+
+  /// Next to cov_, and valid as it is. Only filled in if usesJointDirection().
+  mutable std::vector<NeighborhoodShape> shape_;
+
   /// One of the COV_* states, see IncrementalPointCloud.cpp.
   mutable std::vector<uint8_t> cov_valid_;
 
@@ -556,6 +625,16 @@ class IncrementalPointCloud : public mrpt::maps::CGenericPointsMap,
   /// good), valid only while the index content version stays the same.
   mutable std::vector<uint32_t> provisional_cov_slots_;
   mutable uint64_t              provisional_cov_version_ = 0;
+
+  /// Path [m] traveled by the sensor when each point was inserted, see new_surface_path.
+  mutable std::vector<float> insertion_path_;
+
+  /// Whether some of those points may be of unknown age.
+  mutable bool has_points_of_unknown_age_ = false;
+
+  /// Path [m] traveled by the sensor up to the last insertion, and where it was.
+  double                              path_ = 0;
+  std::optional<mrpt::math::TPoint3D> last_insertion_position_;
 
   /// Diagnostics only: how many times a point covariance has been estimated.
   mutable std::atomic<uint64_t> cov_computations_{0};
@@ -638,10 +717,32 @@ class IncrementalPointCloud : public mrpt::maps::CGenericPointsMap,
    */
   void ensureCovariancesFor(const std::vector<uint32_t>& slots) const;
 
+  /// Whether the directions of the pairs come from both sides, see joint_pair_direction.
+  [[nodiscard]] bool usesJointDirection() const;
+
+  /// For insertion_path_, of the points inserted now.
+  [[nodiscard]] float currentInsertionPath() const;
+
+  /** Lowers the weight of the pairs from `firstPairing` on whose map point
+   *  belongs to a new surface, see new_surface_path. */
+  void weightPairsOfNewSurfaces(
+      const mrpt::poses::CPose3D& localMapPose, mp2p_icp::MatchedPointWithCovList& pairings,
+      std::size_t firstPairing) const;
+
   /** Drops the points appended from `firstAppended` on (not indexed yet) that
    *  lie closer than `min_distance_between_points` to an indexed point.
    */
   void dropAppendedPointsNearExisting(std::size_t firstAppended);
+
+  /** Drops the points from `firstNew` on (not indexed yet) with any coordinate
+   *  that is not finite.
+   */
+  void dropNewNonFinitePoints(std::size_t firstNew);
+
+  /** Drops the points appended from `firstAppended` on (not indexed yet) whose
+   *  flag, starting with that of `firstAppended`, is not zero.
+   */
+  void dropAppendedPoints(std::size_t firstAppended, const std::vector<uint8_t>& isDropped);
 };
 
 }  // namespace mola
