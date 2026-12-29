@@ -26,6 +26,7 @@
 #include <mrpt/core/pimpl.h>
 #include <mrpt/io/CCompressedOutputStream.h>
 #include <mrpt/obs/CObservation.h>
+#include <mrpt/obs/CSensoryFrame.h>
 #include <mrpt/version.h>  // MRPT_VERSION
 
 #include <mutex>
@@ -99,27 +100,45 @@ class RawDataSourceBase : public mola::ExecutableBase
    */
   void initialize(const Yaml& cfg) override final;
 
+  /** @name Offline replay (see mola::OfflineReplay)
+   *  Used by `mola-cli` in offline replay mode, which then never calls
+   *  spinOnce() on dataset sources: the replay driver reads the entries
+   *  (mola::OfflineDatasetSource) and hands each one to its source here.
+   *  @{ */
+
+  /** Sends the observations of one dataset entry to the attached consumers,
+   *  in order, exactly as during timed playback, but at the caller's pace. */
+  void sendOfflineEntryToFrontEnds(const mrpt::obs::CSensoryFrame::Ptr& sf);
+
+  /** The replay of this dataset is over: same effect as reaching its end
+   *  during timed playback (e.g. quitting, with `quit_mola_app_on_dataset_end`). */
+  void notifyOfflineReplayEnded();
+  /** @} */
+
  protected:
   /** Loads children specific parameters */
   virtual void initialize_rds(const Yaml& cfg) = 0;
 
  public:
+  /** Applies the LiDAR beam correction of the common parameters, if one is
+   * defined for `topic` (if given) or for the sensor label of `obs`. Does
+   * nothing otherwise, if the cloud is not loaded, or if this point cloud was
+   * already corrected.
+   *
+   * It is called for every observation sent with
+   * sendObservationsToFrontEnds(), and by mola::OfflineReplay for every
+   * observation it reads, once loaded. Modules that also hand out
+   * observations by other means (e.g. mola::OfflineDatasetSource) should call
+   * it on each observation they create, so all consumers get corrected
+   * clouds; those that read named streams (e.g. ROS topics) should pass the
+   * name too, so a correction can be defined for a topic, whatever its sensor
+   * label is.
+   */
+  void applyLidarBeamCorrection(const CObservation::Ptr& obs, const std::string& topic = {}) const;
+
  protected:
   /** Send an observation to the associated target front-ends */
   void sendObservationsToFrontEnds(const CObservation::Ptr& obs);
-
-  /** Applies the LiDAR beam correction of the common parameters, if one is
-   * defined for `topic` (if given) or for the sensor label of `obs`. Does
-   * nothing otherwise, or if this point cloud was already corrected.
-   *
-   * It is called for every observation sent with
-   * sendObservationsToFrontEnds(). Modules that also hand out observations
-   * by other means (e.g. mola::OfflineDatasetSource) must call it on each
-   * observation they create, so all consumers get corrected clouds; those
-   * that read named streams (e.g. ROS topics) should pass the name too, so a
-   * correction can be defined for a topic, whatever its sensor label is.
-   */
-  void applyLidarBeamCorrection(const CObservation::Ptr& obs, const std::string& topic = {}) const;
 
   /** Make sure the observation is loaded in memory (for externally-stored
    * classes), etc. Only has effect if the option `force_load_lazy_load` was
