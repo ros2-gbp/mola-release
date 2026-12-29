@@ -32,6 +32,7 @@ mola_add_library(
     src/find_best_poses_se2.cpp
     src/RelocalizationICP_SE2.cpp
     src/RelocalizationLikelihood_SE2.cpp
+    src/search_scan_in_map.cpp
     include/mola_relocalization/relocalization.h
   PUBLIC_LINK_LIBRARIES
     mrpt::mrpt_obs
@@ -48,5 +49,8 @@ mola_add_library(
 
 # -----------------------
 # define tests:
-enable_testing()
-add_subdirectory(tests)
+option(BUILD_TESTING "Build unit tests" ON)
+if(BUILD_TESTING)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
