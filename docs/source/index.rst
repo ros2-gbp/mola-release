@@ -1,3 +1,4 @@
+:og:url: https://docs.mola-slam.org/latest/
 :og:description: Open-source LiDAR SLAM for ROS 2 and C++: LiDAR and LiDAR-inertial odometry, live SLAM with loop closure, map-based localization and GNSS geo-referencing, from handheld scanners to legged robots and cars.
 
 .. meta::
@@ -95,6 +96,7 @@
   Camera calibration <camera-calibration-online>
   LiDAR-camera calibration <lidar-camera-calibration-online>
   Multi-LiDAR calibration and time sync <multi-lidar-calibration-online>
+  LiDAR vertical bend check <lidar-vertical-bend-check-online>
 
 .. toctree::
   :maxdepth: 2
