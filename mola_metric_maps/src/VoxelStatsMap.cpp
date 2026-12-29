@@ -51,16 +51,30 @@ constexpr double PLANE_THICKNESS_EPSILON = 1e-4;
 /// Grain size of the parallel per-cell updates.
 constexpr size_t CELL_GRAIN_SIZE = 256;
 
+/// A scan that touches more cells than this does not leave its working memory for
+/// the next ones. So, what is kept takes about 10 MB at most.
+constexpr size_t MAX_KEPT_GROUPS = 65536;
+
 /// The points one scan puts in one cell, relative to the cell center.
 struct ScanGroup
 {
   VoxelStatsMap::global_index3d_t idx;
+  VoxelStatsMap::Cell*            cell = nullptr;
 
   uint32_t n        = 0;
   double   sum[3]   = {0, 0, 0};
   double   sumsq[6] = {0, 0, 0, 0, 0, 0};  // xx, xy, xz, yy, yz, zz
   float    rep[3]   = {0, 0, 0};
   float    rep_d2   = std::numeric_limits<float>::max();
+
+  uint64_t rings[2] = {0, 0};  // scan lines seen, as bits
+  bool     unringed = false;  // points without a ring id
+
+  void addRing(uint16_t ring)
+  {
+    const unsigned r = ring & 127U;
+    rings[r >> 6] |= uint64_t(1) << (r & 63U);
+  }
 
   void add(double dx, double dy, double dz)
   {
@@ -84,6 +98,13 @@ struct ScanGroup
     }
   }
 };
+
+/// a + b, saturated at the largest uint32_t.
+uint32_t saturatingAdd(uint32_t a, uint32_t b)
+{
+  return static_cast<uint32_t>(std::min<uint64_t>(
+      std::numeric_limits<uint32_t>::max(), static_cast<uint64_t>(a) + static_cast<uint64_t>(b)));
+}
 
 Eigen::Matrix3d symFromUpper(const float* c)
 {
@@ -156,6 +177,9 @@ void mergeGroup(
   c.scatter[5] = static_cast<float>(S(2, 2));
   c.w_sum      = static_cast<float>(Wf);
   c.w2_sum     = static_cast<float>(W2);
+  c.rings[0] |= g.rings[0];
+  c.rings[1] |= g.rings[1];
+  c.unringed = c.unringed || g.unringed;
 
   if (g.rep_d2 < c.rep_d2)
   {
@@ -165,12 +189,76 @@ void mergeGroup(
     c.rep[2] = g.rep[2];
   }
 
-  c.points += g.n;
+  c.points = saturatingAdd(c.points, g.n);
   if (c.scans < std::numeric_limits<uint16_t>::max())
   {
     c.scans++;
   }
   c.dirty = true;
+}
+
+void storeScatter(VoxelStatsMap::Cell& c, const Eigen::Matrix3d& S)
+{
+  c.scatter[0] = static_cast<float>(S(0, 0));
+  c.scatter[1] = static_cast<float>(S(0, 1));
+  c.scatter[2] = static_cast<float>(S(0, 2));
+  c.scatter[3] = static_cast<float>(S(1, 1));
+  c.scatter[4] = static_cast<float>(S(1, 2));
+  c.scatter[5] = static_cast<float>(S(2, 2));
+}
+
+/// Merges cell `b` into cell `a`, both relative to the same cell center: the
+/// statistics of the union of their weighted points (Chan's parallel update).
+/// `sameScans`: both were seen by (mostly) the same scans, so the scan count
+/// is the larger one instead of the sum.
+void mergeCells(VoxelStatsMap::Cell& a, const VoxelStatsMap::Cell& b, bool sameScans)
+{
+  const double          Wa = a.w_sum;
+  const double          Wb = b.w_sum;
+  const double          W  = Wa + Wb;
+  const Eigen::Vector3d ma(a.mean[0], a.mean[1], a.mean[2]);
+  const Eigen::Vector3d mb(b.mean[0], b.mean[1], b.mean[2]);
+
+  Eigen::Vector3d mean = ma;
+  Eigen::Matrix3d S    = symFromUpper(a.scatter) + symFromUpper(b.scatter);
+  if (W > 0)
+  {
+    const Eigen::Vector3d delta = mb - ma;
+    mean                        = ma + (Wb / W) * delta;
+    S += (Wa * Wb / W) * delta * delta.transpose();
+  }
+
+  for (int i = 0; i < 3; i++)
+  {
+    a.mean[i] = static_cast<float>(mean[i]);
+  }
+  storeScatter(a, S);
+  a.w_sum  = static_cast<float>(W);
+  a.w2_sum = a.w2_sum + b.w2_sum;
+  a.rings[0] |= b.rings[0];
+  a.rings[1] |= b.rings[1];
+  a.unringed = a.unringed || b.unringed;
+
+  if (b.rep_d2 < a.rep_d2)
+  {
+    a.rep_d2 = b.rep_d2;
+    a.rep[0] = b.rep[0];
+    a.rep[1] = b.rep[1];
+    a.rep[2] = b.rep[2];
+  }
+
+  a.points                     = saturatingAdd(a.points, b.points);
+  constexpr uint32_t MAX_SCANS = std::numeric_limits<uint16_t>::max();
+  if (sameScans)
+  {
+    a.scans = std::max(a.scans, b.scans);
+  }
+  else
+  {
+    a.scans = static_cast<uint16_t>(
+        std::min<uint32_t>(MAX_SCANS, static_cast<uint32_t>(a.scans) + b.scans));
+  }
+  a.dirty = true;
 }
 
 /** Optional per-insertion diagnostics: if MOLA_VOXELSTATSMAP_FILE names a
@@ -191,7 +279,7 @@ std::ostream* insertionStream()
       return {};
     }
     *f << "# call\tscans\tx\ty\tz\tpoints\ttouched\tnew\tcells\tactive\tplane\tgauss"
-          "\tactive_30m\tplane_30m\n";
+          "\tactive_30m\tplane_30m\tlow_dropped\n";
     return f;
   }();
   return s_file ? s_file.get() : nullptr;
@@ -278,7 +366,7 @@ IMPLEMENTS_SERIALIZABLE(VoxelStatsMap, CMetricMap, mola)
 // Serialization
 // =====================================
 
-uint8_t VoxelStatsMap::serializeGetVersion() const { return 0; }
+uint8_t VoxelStatsMap::serializeGetVersion() const { return 1; }
 
 void VoxelStatsMap::serializeTo(mrpt::serialization::CArchive& out) const
 {
@@ -305,6 +393,7 @@ void VoxelStatsMap::serializeTo(mrpt::serialization::CArchive& out) const
       out << v;
     }
     out << c.rep_d2 << c.points << c.scans;
+    out << c.rings[0] << c.rings[1] << c.unringed;
   }
 }
 
@@ -313,6 +402,7 @@ void VoxelStatsMap::serializeFrom(mrpt::serialization::CArchive& in, uint8_t ver
   switch (version)
   {
     case 0:
+    case 1:
     {
       float vxSize = 0;
       in >> vxSize;
@@ -343,6 +433,14 @@ void VoxelStatsMap::serializeFrom(mrpt::serialization::CArchive& in, uint8_t ver
           in >> v;
         }
         in >> c.rep_d2 >> c.points >> c.scans;
+        if (version >= 1)
+        {
+          in >> c.rings[0] >> c.rings[1] >> c.unringed;
+        }
+        else
+        {
+          c.unringed = c.points > 0;  // their rings were not recorded
+        }
 
         // Models are not stored, but derived:
         updateModel(idx, c);
@@ -375,6 +473,8 @@ void VoxelStatsMap::setVoxelProperties(float voxel_size)
 void VoxelStatsMap::internal_clear()
 {
   cells_.clear();
+  blocks_.clear();
+  scanGroups_.ptr.reset();
   scans_inserted_ = 0;
   invalidateCaches();
 }
@@ -401,7 +501,8 @@ uint32_t VoxelStatsMap::effectiveMinScans() const
 
 void VoxelStatsMap::updateModel(const global_index3d_t& idx, Cell& c) const
 {
-  c.dirty = false;
+  c.dirty                = false;
+  c.low_support_withheld = false;
 
   auto& r = c.ref;
 
@@ -410,6 +511,9 @@ void VoxelStatsMap::updateModel(const global_index3d_t& idx, Cell& c) const
                  static_cast<float>(center.x + c.mean[0]), static_cast<float>(center.y + c.mean[1]),
                  static_cast<float>(center.z + c.mean[2]));
   r.model = mp2p_icp::CellModel::Inactive;
+#if defined(MP2P_ICP_HAS_CELL_RINGS)
+  r.rings = static_cast<uint8_t>(c.ringCount());
+#endif
 
   const auto cov = cellCovariance(c);
   if (!cov)
@@ -427,6 +531,13 @@ void VoxelStatsMap::updateModel(const global_index3d_t& idx, Cell& c) const
   if (c.points < insertionOptions.min_points_active)
   {
     return;
+  }
+
+  // A cell fed by a single scan line holds a line, which defines no normal:
+  if (isLowSupportDropped(c))
+  {
+    c.low_support_withheld = true;
+    return;  // not offered to matchers
   }
 
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es;
@@ -457,6 +568,38 @@ void VoxelStatsMap::updateModel(const global_index3d_t& idx, Cell& c) const
 // =====================================
 // Insertion
 // =====================================
+
+namespace
+{
+// Cells per side of a block of VoxelStatsMap::blocks_, as a power of two.
+constexpr int BLOCK_BITS = 6;
+
+using cell_index_t = index3d_t<int32_t>;
+
+cell_index_t blockOf(const cell_index_t& i)
+{
+  return cell_index_t(i.cx >> BLOCK_BITS, i.cy >> BLOCK_BITS, i.cz >> BLOCK_BITS);
+}
+
+// Chebyshev distances from a cell to the nearest and the farthest cells of a block.
+std::pair<int64_t, int64_t> blockDistances(const cell_index_t& block, const cell_index_t& cell)
+{
+  constexpr int64_t SIDE     = int64_t(1) << BLOCK_BITS;
+  int64_t           nearest  = 0;
+  int64_t           farthest = 0;
+
+  const std::pair<int32_t, int32_t> axes[] = {
+      {block.cx, cell.cx}, {block.cy, cell.cy}, {block.cz, cell.cz}};
+  for (const auto& [b, c] : axes)
+  {
+    const int64_t toFirst = static_cast<int64_t>(b) * SIDE - c;
+    const int64_t toLast  = toFirst + SIDE - 1;
+    nearest               = std::max({nearest, toFirst, -toLast});
+    farthest              = std::max({farthest, std::abs(toFirst), std::abs(toLast)});
+  }
+  return {nearest, farthest};
+}
+}  // namespace
 
 void VoxelStatsMap::pruneFarCells(const mrpt::math::TPoint3D& robotPosition)
 {
@@ -501,11 +644,35 @@ void VoxelStatsMap::pruneFarCells(const mrpt::math::TPoint3D& robotPosition)
     maxDist = std::min(maxDist, dists[last]);
   }
 
-  for (auto it = cells_.begin(); it != cells_.end();)
+  if (blocks_.empty())
   {
-    if (chebyshev(it->first) > maxDist)
+    rebuildBlocks();
+  }
+  for (auto it = blocks_.begin(); it != blocks_.end();)
+  {
+    const auto [nearest, farthest] = blockDistances(it->first, center);
+    if (farthest <= maxDist)
     {
-      it = cells_.erase(it);
+      ++it;
+      continue;
+    }
+    auto&  indices = it.value();
+    size_t kept    = 0;
+    for (const auto& idx : indices)
+    {
+      if (nearest <= maxDist && chebyshev(idx) <= maxDist)
+      {
+        indices[kept++] = idx;
+      }
+      else
+      {
+        cells_.erase(idx);
+      }
+    }
+    indices.resize(kept);
+    if (indices.empty())
+    {
+      it = blocks_.erase(it);
     }
     else
     {
@@ -514,9 +681,79 @@ void VoxelStatsMap::pruneFarCells(const mrpt::math::TPoint3D& robotPosition)
   }
 }
 
+void VoxelStatsMap::rebuildBlocks()
+{
+  blocks_map_t blocks;
+  for (const auto& [idx, c] : cells_)
+  {
+    blocks[blockOf(idx)].push_back(idx);
+  }
+  blocks_.swap(blocks);
+}
+
+/// The points of one scan, grouped by cell.
+class VoxelStatsMap::ScanGroups
+{
+ public:
+  /// Drops the groups, but not their memory.
+  void clear()
+  {
+    groups_.clear();
+    std::fill(slots_.begin(), slots_.end(), 0U);
+  }
+
+  /// The groups, in order of first appearance.
+  [[nodiscard]] std::vector<ScanGroup>& all() { return groups_; }
+
+  /// The group of a cell, added if it is new.
+  ScanGroup& of(const global_index3d_t& idx)
+  {
+    if (2 * groups_.size() >= slots_.size())
+    {
+      growTable();
+    }
+    uint32_t& slot = slotOf(idx);
+    if (slot == 0)
+    {
+      groups_.emplace_back().idx = idx;
+      slot                       = static_cast<uint32_t>(groups_.size());
+    }
+    return groups_[slot - 1];
+  }
+
+ private:
+  std::vector<ScanGroup> groups_;
+
+  /// Hash table with linear probing: the position in `groups_` plus one, or zero
+  /// if free. The indices are only in the groups, which are read anyway, so the
+  /// table is small enough to stay in the cache. Its size is a power of two.
+  std::vector<uint32_t> slots_;
+
+  uint32_t& slotOf(const global_index3d_t& idx)
+  {
+    const std::size_t mask = slots_.size() - 1;
+    std::size_t       i    = index3d_hash<int32_t>()(idx) & mask;
+    while (slots_[i] != 0 && !(groups_[slots_[i] - 1].idx == idx))
+    {
+      i = (i + 1) & mask;
+    }
+    return slots_[i];
+  }
+
+  void growTable()
+  {
+    constexpr std::size_t MIN_SIZE = 1024;
+    slots_.assign(std::max(MIN_SIZE, 2 * slots_.size()), 0U);
+    for (std::size_t k = 0; k < groups_.size(); k++)
+    {
+      slotOf(groups_[k].idx) = static_cast<uint32_t>(k + 1);
+    }
+  }
+};
+
 void VoxelStatsMap::insertPointsAsScan(
     const mrpt::poses::CPose3D& cloudPose, const float* xs, const float* ys, const float* zs,
-    size_t n, const mrpt::math::TPoint3D& robotPosition)
+    size_t n, const mrpt::math::TPoint3D& robotPosition, const uint16_t* rings)
 {
   ASSERTMSG_(
       insertionOptions.equal_weight_per_scan || !(insertionOptions.max_scans_per_cell > 0),
@@ -531,9 +768,12 @@ void VoxelStatsMap::insertPointsAsScan(
   }
 
   // 1/3: group the scan points by cell, in order of first appearance.
-  std::vector<ScanGroup>                                            groups;
-  tsl::robin_map<global_index3d_t, uint32_t, index3d_hash<int32_t>> groupOf;
-  groupOf.reserve(n / 4 + 16);
+  if (!scanGroups_.ptr)
+  {
+    scanGroups_.ptr = std::make_shared<ScanGroups>();
+  }
+  auto& scanGroups = *scanGroups_.ptr;
+  scanGroups.clear();
 
   for (size_t i = 0; i < n; i++)
   {
@@ -547,27 +787,48 @@ void VoxelStatsMap::insertPointsAsScan(
     }
     const auto idx = coordToGlobalIdx(gx, gy, gz);
 
-    auto [it, isNew] = groupOf.try_emplace(idx, static_cast<uint32_t>(groups.size()));
-    if (isNew)
-    {
-      groups.emplace_back().idx = idx;
-    }
-    auto&      g = groups[it->second];
+    auto&      g = scanGroups.of(idx);
     const auto c = globalIdxToCenter(idx);
     g.add(gx - c.x, gy - c.y, gz - c.z);
+    if (rings)
+    {
+      g.addRing(rings[i]);
+    }
+    else
+    {
+      g.unringed = true;
+    }
   }
 
-  // 2/3: create the new cells. Nothing is inserted after this, so the cell
-  // pointers stay valid during the parallel updates below.
+  auto& groups = scanGroups.all();
+
+  // 2/3: find the cells, and create the new ones. The pointers stay valid, since
+  // cells do not move when others are inserted.
+  const bool prunes =
+      insertionOptions.remove_cells_farther_than > 0 || insertionOptions.max_cells > 0;
+  const bool blocksInUse = prunes && (!blocks_.empty() || cells_.empty());
+  // Taken out of the map while it is incomplete: if memory runs out in the
+  // middle, the next pruning finds none and builds it again.
+  blocks_map_t blocks;
+  blocks.swap(blocks_);
   size_t nNew = 0;
-  for (const auto& g : groups)
+  for (auto& g : groups)
   {
-    nNew += cells_.try_emplace(g.idx).second ? 1 : 0;
+    const auto [it, isNew] = cells_.try_emplace(g.idx);
+    g.cell                 = &it.value();
+    if (!isNew)
+    {
+      continue;
+    }
+    nNew++;
+    if (blocksInUse)
+    {
+      blocks[blockOf(g.idx)].push_back(g.idx);
+    }
   }
-  std::vector<Cell*> cellPtrs(groups.size());
-  for (size_t k = 0; k < groups.size(); k++)
+  if (blocksInUse)
   {
-    cellPtrs[k] = &cells_.find(groups[k].idx).value();
+    blocks_.swap(blocks);
   }
 
   // 3/3: statistics and models, one cell per task:
@@ -576,7 +837,7 @@ void VoxelStatsMap::insertPointsAsScan(
 
   const auto lambdaUpdate = [&](size_t k)
   {
-    Cell& c = *cellPtrs[k];
+    Cell& c = *groups[k].cell;
     mergeGroup(c, groups[k], equalWeight, maxScans);
     updateModel(groups[k].idx, c);
   };
@@ -598,7 +859,13 @@ void VoxelStatsMap::insertPointsAsScan(
   }
 #endif
 
-  scans_inserted_++;
+  scans_inserted_ = saturatingAdd(scans_inserted_, 1);
+
+  const size_t nGroups = groups.size();
+  if (groups.capacity() > MAX_KEPT_GROUPS)
+  {
+    scanGroups_.ptr.reset();  // and `groups` with it
+  }
 
   if (auto* dbg = insertionStream(); dbg)
   {
@@ -606,9 +873,14 @@ void VoxelStatsMap::insertPointsAsScan(
     size_t       nPlane   = 0;
     size_t       nNear    = 0;
     size_t       nNearPl  = 0;
+    size_t       nLowDrop = 0;
     const double maxDist2 = 30.0 * 30.0;
     for (const auto& [idx, c] : cells_)
     {
+      // Cells that would be offered but for the policy, as decided at their last refresh:
+      const bool offerable =
+          c.points >= insertionOptions.min_points_active && c.scans >= effectiveMinScans();
+      nLowDrop += (offerable && c.low_support_withheld) ? 1 : 0;
       if (!isActive(c))
       {
         continue;
@@ -628,9 +900,9 @@ void VoxelStatsMap::insertPointsAsScan(
     // One row per insertion, kept whole if several maps write at once:
     std::ostringstream row;
     row << insertionCallCounter++ << '\t' << scans_inserted_ << '\t' << robotPosition.x << '\t'
-        << robotPosition.y << '\t' << robotPosition.z << '\t' << n << '\t' << groups.size() << '\t'
+        << robotPosition.y << '\t' << robotPosition.z << '\t' << n << '\t' << nGroups << '\t'
         << nNew << '\t' << cells_.size() << '\t' << nActive << '\t' << nPlane << '\t'
-        << (nActive - nPlane) << '\t' << nNear << '\t' << nNearPl << '\n';
+        << (nActive - nPlane) << '\t' << nNear << '\t' << nNearPl << '\t' << nLowDrop << '\n';
     const std::lock_guard<std::mutex> lck(insertionStreamMtx);
     *dbg << row.str();
   }
@@ -643,7 +915,19 @@ void VoxelStatsMap::insertScan(
   const auto& xs = pts.getPointsBufferRef_x();
   const auto& ys = pts.getPointsBufferRef_y();
   const auto& zs = pts.getPointsBufferRef_z();
-  insertPointsAsScan(cloudPose, xs.data(), ys.data(), zs.data(), xs.size(), robotPosition);
+  const auto* rf = pts.getPointsBufferRef_uint16_field(mrpt::maps::CPointsMap::POINT_FIELD_RING_ID);
+  const uint16_t* rings = (rf && rf->size() == xs.size()) ? rf->data() : nullptr;
+  insertPointsAsScan(cloudPose, xs.data(), ys.data(), zs.data(), xs.size(), robotPosition, rings);
+}
+
+bool VoxelStatsMap::isLowSupportDropped(const Cell& c) const
+{
+  if (insertionOptions.low_support_policy == LowSupportPolicy::None)
+  {
+    return false;
+  }
+  const auto nRings = c.ringCount();
+  return nRings > 0 && nRings < insertionOptions.low_support_min_rings;
 }
 
 bool VoxelStatsMap::internal_insertObservation(
@@ -672,6 +956,153 @@ bool VoxelStatsMap::internal_insertObservation(
   return false;
 
   MRPT_END
+}
+
+// =====================================
+// Frame change and merging
+// =====================================
+
+VoxelStatsMap::cells_map_t VoxelStatsMap::movedCells(
+    const cells_map_t& src, const mrpt::poses::CPose3D& pose) const
+{
+  cells_map_t out;
+  out.reserve(src.size());
+
+  const Eigen::Matrix3d R = pose.getRotationMatrix().asEigen();
+
+  // The identity keeps the voxels: rebuilding them from the stored float
+  // offsets could move a mean lying on a voxel boundary to the next voxel.
+  const bool isIdentity =
+      pose.x() == 0 && pose.y() == 0 && pose.z() == 0 && R == Eigen::Matrix3d::Identity();
+
+  for (const auto& [srcIdx, srcCell] : src)
+  {
+    Cell c  = srcCell;
+    c.ref   = {};
+    c.dirty = true;
+
+    global_index3d_t idx = srcIdx;
+    if (!isIdentity)
+    {
+      const auto srcCenter = globalIdxToCenter(srcIdx);
+
+      // The new cell is the one holding the moved mean:
+      double mx = 0;
+      double my = 0;
+      double mz = 0;
+      pose.composePoint(
+          srcCenter.x + srcCell.mean[0], srcCenter.y + srcCell.mean[1],
+          srcCenter.z + srcCell.mean[2], mx, my, mz);
+      ASSERTMSG_(
+          isIndexable(mx, my, mz),
+          "VoxelStatsMap: a frame change would move a cell out of the indexable range");
+      idx               = coordToGlobalIdx(mx, my, mz);
+      const auto center = globalIdxToCenter(idx);
+
+      c.mean[0] = static_cast<float>(mx - center.x);
+      c.mean[1] = static_cast<float>(my - center.y);
+      c.mean[2] = static_cast<float>(mz - center.z);
+      storeScatter(c, R * symFromUpper(srcCell.scatter) * R.transpose());
+
+      double rx = 0;
+      double ry = 0;
+      double rz = 0;
+      pose.composePoint(
+          srcCenter.x + srcCell.rep[0], srcCenter.y + srcCell.rep[1], srcCenter.z + srcCell.rep[2],
+          rx, ry, rz);
+      c.rep[0] = static_cast<float>(rx - center.x);
+      c.rep[1] = static_cast<float>(ry - center.y);
+      c.rep[2] = static_cast<float>(rz - center.z);
+      c.rep_d2 = c.rep[0] * c.rep[0] + c.rep[1] * c.rep[1] + c.rep[2] * c.rep[2];
+    }
+
+    auto [it, isNew] = out.try_emplace(idx, c);
+    if (!isNew)
+    {
+      mergeCells(it.value(), c, true /*sameScans*/);
+    }
+  }
+  return out;
+}
+
+void VoxelStatsMap::updateDirtyModels(cells_map_t& cells) const
+{
+  // One cell per task. Nothing is inserted from here on, so the cell pointers
+  // stay valid:
+  std::vector<std::pair<global_index3d_t, Cell*>> dirty;
+  for (auto it = cells.begin(); it != cells.end(); ++it)
+  {
+    if (it->second.dirty)
+    {
+      dirty.emplace_back(it->first, &it.value());
+    }
+  }
+#if defined(MOLA_METRIC_MAPS_USE_TBB)
+  tbb::parallel_for(
+      tbb::blocked_range<size_t>(0, dirty.size(), CELL_GRAIN_SIZE),
+      [&](const tbb::blocked_range<size_t>& r)
+      {
+        for (size_t k = r.begin(); k < r.end(); k++)
+        {
+          updateModel(dirty[k].first, *dirty[k].second);
+        }
+      });
+#else
+  for (auto& [idx, c] : dirty)
+  {
+    updateModel(idx, *c);
+  }
+#endif
+}
+
+void VoxelStatsMap::transform_map_left_multiply(const mrpt::poses::CPose3D& b)
+{
+  // Built aside, models included, so a failure leaves the map as it was:
+  cells_map_t moved = movedCells(cells_, b);
+  updateDirtyModels(moved);
+  cells_.swap(moved);
+  blocks_.clear();
+  invalidateCaches();
+}
+
+void VoxelStatsMap::merge_with(
+    const mp2p_icp::MetricMapMergeCapable&     source,
+    const std::optional<mrpt::poses::CPose3D>& otherRelativePose)
+{
+  const auto* src = dynamic_cast<const VoxelStatsMap*>(&source);
+  ASSERTMSG_(src, "VoxelStatsMap::merge_with(): the source must be a VoxelStatsMap too");
+  ASSERT_(src != this);
+  ASSERTMSG_(
+      src->voxel_size_ == voxel_size_,
+      "VoxelStatsMap::merge_with(): both maps must have the same voxel size");
+
+  // The changed cells are built aside, models included, so a rejected merge
+  // leaves this map as it was. Source cells meeting each other saw the same
+  // scans of the source map; meeting a cell of this map, they saw different
+  // ones:
+  cells_map_t moved =
+      movedCells(src->cells_, otherRelativePose.value_or(mrpt::poses::CPose3D::Identity()));
+  for (auto it = moved.begin(); it != moved.end(); ++it)
+  {
+    const auto dst = cells_.find(it->first);
+    if (dst != cells_.end())
+    {
+      Cell merged = dst->second;
+      mergeCells(merged, it->second, false /*sameScans*/);
+      it.value() = merged;
+    }
+  }
+  updateDirtyModels(moved);
+
+  // The commit. Only running out of memory can interrupt it (the table may
+  // grow), which leaves part of the merge in.
+  invalidateCaches();
+  blocks_.clear();
+  for (const auto& [idx, c] : moved)
+  {
+    cells_.insert_or_assign(idx, c);
+  }
+  scans_inserted_ = saturatingAdd(scans_inserted_, src->scans_inserted_);
 }
 
 // =====================================
@@ -930,6 +1361,22 @@ void VoxelStatsMap::TInsertionOptions::loadFromConfigFile(
   MRPT_LOAD_CONFIG_VAR(max_scans_per_cell, double, c, s);
   MRPT_LOAD_CONFIG_VAR(remove_cells_farther_than, double, c, s);
   max_cells = static_cast<uint64_t>(c.read_double(s, "max_cells", static_cast<double>(max_cells)));
+
+  const std::string pol = c.read_string(s, "low_support_policy", "", false);
+  if (pol == "none")
+  {
+    low_support_policy = LowSupportPolicy::None;
+  }
+  else if (pol == "drop")
+  {
+    low_support_policy = LowSupportPolicy::Drop;
+  }
+  else if (!pol.empty())
+  {
+    THROW_EXCEPTION_FMT("VoxelStatsMap: unknown low_support_policy '%s' (none, drop)", pol.c_str());
+  }
+  low_support_min_rings = static_cast<uint32_t>(
+      std::max(1, c.read_int(s, "low_support_min_rings", static_cast<int>(low_support_min_rings))));
 }
 
 void VoxelStatsMap::TInsertionOptions::dumpToTextStream(std::ostream& out) const
@@ -943,14 +1390,18 @@ void VoxelStatsMap::TInsertionOptions::dumpToTextStream(std::ostream& out) const
   LOADABLEOPTS_DUMP_VAR(max_scans_per_cell, double);
   LOADABLEOPTS_DUMP_VAR(remove_cells_farther_than, double);
   out << mrpt::format("max_cells = %lu\n", static_cast<unsigned long>(max_cells));
+  out << mrpt::format(
+      "low_support_policy = %s\n", low_support_policy == LowSupportPolicy::Drop ? "drop" : "none");
+  out << mrpt::format("low_support_min_rings = %u\n", low_support_min_rings);
 }
 
 void VoxelStatsMap::TInsertionOptions::writeToStream(mrpt::serialization::CArchive& out) const
 {
-  const int8_t version = 0;
+  const int8_t version = 1;
   out << version;
   out << equal_weight_per_scan << min_scans_active << min_points_active << plane_max_thickness
       << plane_min_ratio << max_scans_per_cell << remove_cells_farther_than << max_cells;
+  out << static_cast<uint8_t>(low_support_policy) << low_support_min_rings;
 }
 
 void VoxelStatsMap::TInsertionOptions::readFromStream(mrpt::serialization::CArchive& in)
@@ -960,8 +1411,19 @@ void VoxelStatsMap::TInsertionOptions::readFromStream(mrpt::serialization::CArch
   switch (version)
   {
     case 0:
+    case 1:
       in >> equal_weight_per_scan >> min_scans_active >> min_points_active >> plane_max_thickness >>
           plane_min_ratio >> max_scans_per_cell >> remove_cells_farther_than >> max_cells;
+      // Older streams predate the low-support options: their defaults.
+      low_support_policy    = LowSupportPolicy::None;
+      low_support_min_rings = 2;
+      if (version >= 1)
+      {
+        uint8_t pol = 0;
+        in >> pol >> low_support_min_rings;
+        ASSERT_LE_(pol, static_cast<uint8_t>(LowSupportPolicy::Drop));
+        low_support_policy = static_cast<LowSupportPolicy>(pol);
+      }
       break;
     default:
       MRPT_THROW_UNKNOWN_SERIALIZATION_VERSION(version);

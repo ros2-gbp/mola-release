@@ -19,7 +19,9 @@
 #pragma once
 
 #include <mola_metric_maps/OptionsCapable.h>
+#include <mola_metric_maps/StableHashMap.h>
 #include <mola_metric_maps/index3d_t.h>
+#include <mp2p_icp/MetricMapMergeCapable.h>
 #include <mp2p_icp/NearestCellCapable.h>
 #include <mrpt/img/TColor.h>
 #include <mrpt/maps/CMetricMap.h>
@@ -33,9 +35,11 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace mola
 {
@@ -56,13 +60,31 @@ namespace mola
  *   the first; a Gaussian otherwise. Models are refreshed at insertion, so
  *   queries are pure reads.
  * - Metric: covariances are in m^2.
+ * - Frame change and merging (mp2p_icp::MetricMapMergeCapable): a cell is
+ *   moved by its statistics (mean' = R mean + t, scatter' = R scatter R^T)
+ *   and re-binned by its moved mean; cells that land in the same voxel are
+ *   merged into the statistics of the union of their points. A cell keeps no
+ *   points, so its extent is not split across the new grid.
+ *
+ * Low-support cells: a cell fed by a single scan line (ring) holds a line, and
+ *   a line does not define a surface normal: the plane test would take the
+ *   direction of least sensor noise instead. With `low_support_policy: drop`,
+ *   cells fed by fewer than `low_support_min_rings` rings are not offered to
+ *   matchers. The rings come from the `ring` field of the inserted clouds. A
+ *   cell that also holds points without one is never withheld, so clouds
+ *   without a ring field are never affected. Off by default. A matcher can
+ *   instead weigh such cells by itself: the number of rings of each cell is
+ *   offered in mp2p_icp::NearestCellCapable::CellRef::rings.
  *
  * Diagnostics: if the environment variable `MOLA_VOXELSTATSMAP_FILE` names a
  * writable file, one line per inserted scan is appended with the cell counts
  * (touched, new and total; active, planes and Gaussians overall; active and
- * planes within 30 m of the robot). Off by default.
+ * planes within 30 m of the robot; cells dropped by the low-support policy).
+ * Off by default.
  *
- * It implements mp2p_icp::NearestCellCapable for mp2p_icp::Matcher_VoxelCell.
+ * It implements mp2p_icp::NearestCellCapable for mp2p_icp::Matcher_VoxelCell,
+ * and mp2p_icp::MetricMapMergeCapable, so a mp2p_icp::metric_map_t holding it
+ * can be merged or moved to another frame.
  *
  * The cell model follows the covariance-informed cells of CIO-LIO (running
  * weighted mean and scatter, plane or Gaussian by the eigenvalues), with a
@@ -70,6 +92,7 @@ namespace mola
  */
 class VoxelStatsMap : public mrpt::maps::CMetricMap,
                       public mp2p_icp::NearestCellCapable,
+                      public mp2p_icp::MetricMapMergeCapable,
                       public mola::OptionsCapable
 {
   DEFINE_SERIALIZABLE(VoxelStatsMap, mola)
@@ -164,11 +187,33 @@ class VoxelStatsMap : public mrpt::maps::CMetricMap,
     /// Statistics changed since the model was last computed.
     bool dirty = false;
 
+    /// Withheld by the low-support policy alone at the last model refresh.
+    bool low_support_withheld = false;
+
+    /// Fed by points without a ring id, so `rings` does not describe its support.
+    bool unringed = false;
+
+    /// The scan lines (ring ids, modulo 128) that fed the cell, as bits.
+    uint64_t rings[2] = {0, 0};
+
     /// The model offered to matchers, in the map frame.
     mp2p_icp::NearestCellCapable::CellRef ref;
+
+    /// Number of distinct scan lines that fed the cell, as told by the ring ids
+    /// modulo 128: two scan lines 128 ids apart are too far from each other to
+    /// share a small cell. Zero if unknown: any point without a ring id may come
+    /// from a scan line of its own.
+    [[nodiscard]] uint32_t ringCount() const
+    {
+      if (unringed)
+      {
+        return 0;
+      }
+      return static_cast<uint32_t>(__builtin_popcountll(rings[0]) + __builtin_popcountll(rings[1]));
+    }
   };
 
-  using cells_map_t = tsl::robin_map<global_index3d_t, Cell, index3d_hash<int32_t>>;
+  using cells_map_t = StableHashMap<global_index3d_t, Cell, index3d_hash<int32_t>>;
 
   /** The statistics of one cell, in the map frame. */
   struct CellStats
@@ -228,6 +273,29 @@ class VoxelStatsMap : public mrpt::maps::CMetricMap,
 
   /** @} */
 
+  /** @name API of the MetricMapMergeCapable interface
+   *  @{ */
+
+  /** Adds the cells of another VoxelStatsMap with the same voxel size, moved
+   *  first by `otherRelativePose` if given (as transform_map_left_multiply()
+   *  does). Both maps saw different scans, so the scan counts of merged cells,
+   *  and of the maps, add up. Throws, leaving this map unchanged, if a moved
+   *  cell would be out of the indexable range (see isIndexable()). The cost
+   *  is proportional to the source map. */
+  void merge_with(
+      const mp2p_icp::MetricMapMergeCapable&     source,
+      const std::optional<mrpt::poses::CPose3D>& otherRelativePose = std::nullopt) override;
+
+  /** Re-expresses the map in another frame, p' = b (+) p: each cell is moved
+   *  and re-binned by its new mean, and cells landing in the same voxel are
+   *  merged. Those mostly saw the same scans, so a merged cell keeps the
+   *  larger of their scan counts, not the sum. Models are recomputed. Throws,
+   *  leaving the map unchanged, if a moved cell would be out of the indexable
+   *  range (see isIndexable()). */
+  void transform_map_left_multiply(const mrpt::poses::CPose3D& b) override;
+
+  /** @} */
+
   /** @name Public virtual methods implementation for CMetricMap
    *  @{ */
 
@@ -262,6 +330,13 @@ class VoxelStatsMap : public mrpt::maps::CMetricMap,
     float voxel_size = 0.5f;
   };
   TCreationOptions creationOptions;
+
+  /** What to do with a cell fed by too few scan lines (see the class docs). */
+  enum class LowSupportPolicy : uint8_t
+  {
+    None = 0,
+    Drop = 1,
+  };
 
   /** Options for insertion and for the cell models. */
   struct TInsertionOptions : public mrpt::config::CLoadableOptions
@@ -307,8 +382,16 @@ class VoxelStatsMap : public mrpt::maps::CMetricMap,
      *  max_cells may remain. */
     uint64_t max_cells = 0;
 
+    /** Policy for cells fed by fewer than `low_support_min_rings` rings, and
+     *  at least one (clouds without a ring field are not affected): `none`
+     *  (default) or `drop` (not offered to matchers). */
+    LowSupportPolicy low_support_policy = LowSupportPolicy::None;
+
+    uint32_t low_support_min_rings = 2;
+
     /* The classification options (`min_points_active`, `plane_max_thickness`,
-     * `plane_min_ratio`) are applied when a cell's model is refreshed, i.e.
+     * `plane_min_ratio`) and the low-support options (`low_support_policy`,
+     * `low_support_min_rings`) are applied when a cell's model is refreshed, i.e.
      * when a scan touches it; `min_points_active` is also checked by
      * isActive(). */
   };
@@ -350,7 +433,30 @@ class VoxelStatsMap : public mrpt::maps::CMetricMap,
 
   cells_map_t cells_;
 
+  /// The indices of `cells_`, by cubic blocks of cells, so pruning the far ones
+  /// only visits the blocks at the border. Kept up to date by the insertion of
+  /// scans; empty, to be built again when needed, after any other change.
+  using blocks_map_t =
+      tsl::robin_map<global_index3d_t, std::vector<global_index3d_t>, index3d_hash<int32_t>>;
+  blocks_map_t blocks_;
+
   uint32_t scans_inserted_ = 0;
+
+  /// Working memory of insertPointsAsScan(), kept from one scan to the next.
+  class ScanGroups;
+
+  /// Working memory is not part of the contents of a map, so it is not copied nor
+  /// moved with them: each map creates its own when it needs it.
+  struct ScanGroupsPtr
+  {
+    ScanGroupsPtr() = default;
+    ScanGroupsPtr(const ScanGroupsPtr&) {}
+    ScanGroupsPtr& operator=(const ScanGroupsPtr&) { return *this; }
+    ~ScanGroupsPtr() = default;
+
+    std::shared_ptr<ScanGroups> ptr;
+  };
+  ScanGroupsPtr scanGroups_;
 
   mutable mrpt::maps::CSimplePointsMap::Ptr cachedPoints_;
   /// The activity thresholds cachedPoints_ was built with.
@@ -362,13 +468,30 @@ class VoxelStatsMap : public mrpt::maps::CMetricMap,
   /// Recomputes the model of a cell from its statistics.
   void updateModel(const global_index3d_t& idx, Cell& c) const;
 
+  /// Builds `blocks_` from `cells_`.
+  void rebuildBlocks();
+
   /// Removes cells far from the robot, see TInsertionOptions.
   void pruneFarCells(const mrpt::math::TPoint3D& robotPosition);
 
-  /// The core of insertScan(), from raw coordinates.
+  /// The cells of `src` (same voxel size) moved by `pose` and re-binned by
+  /// their moved means; cells of `src` landing in the same voxel are merged as
+  /// having seen the same scans. The identity keeps every cell in its voxel.
+  /// Throws if a moved mean cannot be indexed, so callers change nothing then.
+  [[nodiscard]] cells_map_t movedCells(
+      const cells_map_t& src, const mrpt::poses::CPose3D& pose) const;
+
+  /// Recomputes the models of the cells of `cells` marked dirty.
+  void updateDirtyModels(cells_map_t& cells) const;
+
+  /// The core of insertScan(), from raw coordinates. `rings`, if not null,
+  /// holds the scan line of each point.
   void insertPointsAsScan(
       const mrpt::poses::CPose3D& cloudPose, const float* xs, const float* ys, const float* zs,
-      size_t n, const mrpt::math::TPoint3D& robotPosition);
+      size_t n, const mrpt::math::TPoint3D& robotPosition, const uint16_t* rings = nullptr);
+
+  /// Whether the low-support policy keeps the cell from being offered.
+  [[nodiscard]] bool isLowSupportDropped(const Cell& c) const;
 
  protected:
   void internal_clear() override;
