@@ -44,9 +44,10 @@ include_directories(BEFORE SYSTEM
 mola_add_library(
   TARGET ${PROJECT_NAME}
   SOURCES ${LIB_SRCS} ${LIB_PUBLIC_HDRS}
-  PRIVATE_LINK_LIBRARIES
+  PUBLIC_LINK_LIBRARIES
     mola::mola_kernel
     mrpt::mrpt_obs
+  PRIVATE_LINK_LIBRARIES
     mrpt_libros_bridge::mrpt_libros_bridge
     tf2::tf2
     rclcpp::rclcpp
@@ -77,7 +78,9 @@ mola_add_executable(
 
 # -----------------------
 # Unit tests:
-option(MOLA_INPUT_ROSBAG2_BUILD_TESTING "Build the unit tests" ON)
+option(BUILD_TESTING "Build unit tests" ON)
+include(CMakeDependentOption)
+cmake_dependent_option(MOLA_INPUT_ROSBAG2_BUILD_TESTING "Build the unit tests" ON "BUILD_TESTING" OFF)
 if(MOLA_INPUT_ROSBAG2_BUILD_TESTING)
   enable_testing()
   mola_add_test(
