@@ -42,6 +42,13 @@ mola_add_test(
 )
 
 mola_add_test(
+  TARGET  test-mola_metric_maps_voxel_point_group
+  SOURCES test-mola_metric_maps_voxel_point_group.cpp
+  LINK_LIBRARIES
+  mola_metric_maps
+)
+
+mola_add_test(
   TARGET  test-mola_metric_maps_ndt
   SOURCES test-mola_metric_maps_ndt.cpp
   LINK_LIBRARIES
@@ -63,6 +70,14 @@ mola_add_test(
 )
 
 mola_add_test(
+  TARGET  test-mola_metric_maps_view_direction
+  SOURCES test-mola_metric_maps_view_direction.cpp
+  LINK_LIBRARIES
+  mola_metric_maps
+  Eigen3::Eigen
+)
+
+mola_add_test(
   TARGET  test-mola_metric_maps_tsdf
   SOURCES test-mola_metric_maps_tsdf.cpp
   LINK_LIBRARIES
@@ -70,6 +85,13 @@ mola_add_test(
 )
 
 if(MOLA_METRIC_MAPS_HAS_VOXEL_STATS_MAP)
+  mola_add_test(
+    TARGET  test-mola_metric_maps_stable_hash_map
+    SOURCES test-mola_metric_maps_stable_hash_map.cpp
+    LINK_LIBRARIES
+    mola_metric_maps
+  )
+
   mola_add_test(
     TARGET  test-mola_metric_maps_voxelstatsmap
     SOURCES test-mola_metric_maps_voxelstatsmap.cpp
@@ -107,6 +129,16 @@ mola_add_test(
   mola_metric_maps
 )
 
+# It replaces the global operator new, which does not reach a DLL:
+if(NOT WIN32)
+  mola_add_test(
+    TARGET  test-mola_metric_maps_memory
+    SOURCES test-mola_metric_maps_memory.cpp
+    LINK_LIBRARIES
+    mola_metric_maps
+  )
+endif()
+
 # LiDAR-odometry-like stress test. Meant to be run under a sanitizer or
 # valgrind too, see tests/README-sanitizers.md
 mola_add_test(
@@ -133,6 +165,14 @@ if(mola_test_datasets_FOUND)
   target_compile_definitions(test-mola_metric_maps_incrementalpointcloud_covcache
     PRIVATE TEST_DATASETS_ROOT=\"${mola_test_datasets_DIR}/../datasets/\")
 endif()
+
+mola_add_test(
+  TARGET  test-mola_metric_maps_incrementalpointcloud_pairs
+  SOURCES test-mola_metric_maps_incrementalpointcloud-pairs.cpp
+  LINK_LIBRARIES
+  mola_metric_maps
+  Eigen3::Eigen
+)
 
 mola_add_test(
   TARGET  test-mola_metric_maps_covariance_shape
