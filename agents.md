@@ -105,9 +105,11 @@ All plugin modules derive from these virtual base classes:
     only: never by a `FilterBase`, where the parameters are an error. The corrections
     of each instance are kept in a side table in `RawDataSourceBase.cpp`, not
     in a data member, so the class layout does not change. Modules with
-    random access (`OfflineDatasetSource`) must also call
+    random access (`OfflineDatasetSource`) should also call
     `applyLidarBeamCorrection(obs, topic)` on each observation they create
-    (done in `mola_input_rosbag2`). Feature macro:
+    (done in `mola_input_rosbag2`, with the topic); `OfflineReplay` applies it
+    to every observation it reads, once loaded, so offline runs get corrected
+    clouds from any source. Feature macro:
     `MOLA_KERNEL_RDS_HAS_LIDAR_BEAM_CORRECTION`. User docs:
     `docs/source/supported-sensors.rst`.
 - `FrontEndBase` — LiDAR/visual frontend algorithms
@@ -116,6 +118,13 @@ All plugin modules derive from these virtual base classes:
 - `LocalizationSourceBase` — localization systems
 - `MapSourceBase` / `MapServer` — map sources/servers
 - `RawDataConsumer` — sink for observations produced by a `RawDataSourceBase`
+- `BusyStatusProvider`: optional mix-in (found with `dynamic_cast`) for modules
+  that process their input asynchronously: `isBusy()` (accepted input it can
+  finish without more input; input held back waiting for other input, e.g. a
+  scan waiting for IMU, does not count) and `onEndOfInput()` (process what is
+  held back). Its header documents the contract for consumers replayed offline:
+  never block in `onNewObservation()` waiting for future input, no wall-clock
+  decisions. Docs: `mola_architecture.rst` (offline replay section).
 - `DiagnosticsProvider` — structured REP-107 diagnostics (`DiagnosticLevel`,
   `DiagnosticStatusMsg`). Any module implementing it has its messages collected
   and republished by `BridgeROS2` on `/diagnostics` (topic prefix
@@ -230,6 +239,20 @@ All plugin modules derive from these virtual base classes:
 Other key types:
 - `GuiWidgetDescription` — descriptor for GUI widget creation (backend-agnostic)
 - `MinimalModuleContainer` — module loading and lifecycle
+- `OfflineReplay` (`utils/OfflineReplay.h`): the offline replay driver of the
+  batch CLIs (LO, VisualSlam, DLIO, EllipseLIO, KISS, CT-LIO): ordered,
+  lossless, deterministic. Per entry: `on_entry` hook, delivery consumer by
+  consumer in registration order (each with an optional selector, e.g.
+  `select_first_of_classes()`), wait until every `BusyStatusProvider` (consumers
+  and `add_busy_provider()`) is idle, `after_step` hook (false ends the input).
+  Read-ahead thread (`load()` included; a failed load leaves the observation
+  unloaded for its consumer) is the only one touching the sources; several
+  sources are merged by stamp. Providers may hand work to each other in any
+  registration order (acyclic): "idle" takes N all-idle polls in a row, and the
+  default `on_end_of_input` runs N rounds of `onEndOfInput()` + wait (N =
+  providers), so `onEndOfInput()` must tolerate repeated calls. Optional pacing
+  (`max_speed`, sliced sleeps), pause, `request_stop()`. Tests:
+  `tests/test_offline_replay.cpp`.
 
 ### `mola_yaml` — YAML Parser
 Features: variable substitution (`$var`), file includes (`@include`), deep-merge
@@ -279,6 +302,20 @@ until then).
   they replay at their own pace and catch up on the next cycle, so for them
   `execution_rate` is just a polling rate. So are `Dataset_UI` modules while
   `datasetUI_enabled()` returns `true`.
+- Offline replay mode (`--offline-replay` or `MOLA_OFFLINE_REPLAY=true`,
+  `Parameters::offline_replay`): all `RawDataSourceBase` modules except
+  `FilterBase`s must be `OfflineDatasetSource`s (checked at `spin()`). Their
+  `spinOnce()` is never called; one `mola::OfflineReplay` thread reads all of them and delivers each
+  entry through its own source (`sendOfflineEntryToFrontEnds()`), waiting on
+  every `BusyStatusProvider` module. Pause/speed come from the sources'
+  `Dataset_UI` (polled in `internal_spin_tasks()`); teleport is ignored. At the
+  end: `onEndOfInput()` on providers, then `notifyOfflineReplayEnded()` (same as
+  a dataset end in timed playback). A replay error makes `mola-cli` exit 1
+  (`offlineReplayFailed()`), and so does, in any mode, a module thread ending
+  by an exception (`moduleFailed()`: initialize(), spinOnce() or onQuit()). `FilterBase` is a `BusyStatusProvider` (one FIFO
+  worker thread; pending observations counted by tokens owned by the tasks).
+  User docs: `module-mola-launcher.rst` (`mola_cli_offline_replay`: examples,
+  supported sources, exit codes).
 
 ### `mola_bridge_ros2` — ROS 2 Integration
 - Consumes ROS 2 sensor topics as MOLA `RawDataSource`
@@ -384,8 +421,23 @@ Classes registered by `src/register.cpp` (these are the names a YAML must use):
   rule: thickness and `plane_min_ratio`), refreshed at insertion, so queries are
   pure reads. Metric covariances (m^2). Own cell, then the closest active of 26
   neighbors within one cell diagonal. Pruning as TSDF (Chebyshev extent +
-  `max_cells`). Renders and exports active cell means. Tests:
-  `tests/test-mola_metric_maps_voxelstatsmap.cpp`.
+  `max_cells`), but by blocks of 64^3 cells (`blocks_`): each insertion checks the
+  distance of every block, and visits the cells of those at the border only (of all
+  of them if `max_cells` is exceeded). `blocks_` must be cleared by whatever changes
+  `cells_` other than an insertion. `cells_` is a `StableHashMap`, so cells do not
+  move when the table grows. Renders and exports active cell means. Implements
+  `mp2p_icp::MetricMapMergeCapable` (a frame change, e.g. a map re-level, and
+  merging): cells move by their statistics, are re-binned by their moved mean,
+  and cells landing in one voxel merge as the union of their points (the larger
+  scan count on a frame change, the sum on a merge of two maps). Each cell keeps
+  the ring ids that fed it (from the cloud's `ring` field; serialized since map
+  version 1); `low_support_policy: drop` withholds cells fed by fewer than
+  `low_support_min_rings` rings (default off; clouds without rings unaffected).
+  The count is also offered to matchers (`CellRef::rings`, 0 = unknown), for
+  `Matcher_VoxelCell`'s `thin_cell_rings`.
+  Tests: `tests/test-mola_metric_maps_voxelstatsmap.cpp`, and
+  `tests/test-mola_metric_maps_memory.cpp` (memory held by this map and by the
+  voxel index of `IncrementalPointCloud`).
 - `KeyframePointCloudMap`
 - `IncrementalPointCloud` (new 2026): sliding-window LIO local map derived from
   `mrpt::maps::CGenericPointsMap`, backed by **one** incremental spatial index
@@ -395,7 +447,9 @@ Classes registered by `src/register.cpp` (these are the names a YAML must use):
   k-d tree (`KDTreeSingleIndexIncrementalAdaptor`, or the `…MT` variant with
   background rebuilds). Both implement `internal::IncrementalKDTree` (the name
   predates the voxel index) and are exact: same neighbors up to the order of
-  equidistant ones. Insertion goes through the inherited `CPointsMap` entry points (the
+  equidistant ones. The voxel index scans its points in groups of eight
+  (`src/VoxelPointGroup*`), with AVX if the processor has it, chosen at run time;
+  all versions must give the same neighbors, in the same order. Insertion goes through the inherited `CPointsMap` entry points (the
   index picks up appended points lazily); `creationOptions.remove_points_farther_than`
   trims a cube around the robot on each `insertObservation()`, and the slots
   freed by the index are recycled, keeping storage bounded under churn.
@@ -405,7 +459,11 @@ Classes registered by `src/register.cpp` (these are the names a YAML must use):
   in a single tree and rendered, so it needs a far tighter budget than KFM's
   equivalent -- around the sensor range, not several times it.
   The voxel index keeps, per voxel (`index_voxel_size`, default 1 m), a
-  contiguous copy of its points and their slots; queries visit Chebyshev rings
+  contiguous copy of its points and their slots. Voxels are found through their
+  block of 4x4x4 (`key2block_`, the only hash table), and a trim skips the blocks
+  that are whole inside of the cube. The time of an insertion does not depend on
+  `reserve_points`, which only takes address space (room for the index is an
+  estimate from it). Queries visit Chebyshev rings
   of voxels around the query, prune each voxel by its box distance before any
   hash lookup, and stop when no unvisited voxel can be closer. Exactness
   depends on two conservative margins, don't remove them: every voxel box is
@@ -455,6 +513,22 @@ Classes registered by `src/register.cpp` (these are the names a YAML must use):
   have their view fields dropped on load, since those were stored in
   per-insertion sensor frames; an in-place coordinate rewrite detected behind
   the map's back (base-class call) zeroes them, since its rotation is unknown.
+  Two options change the information of the cov-to-cov pairs
+  (tests: `tests/test-mola_metric_maps_incrementalpointcloud-pairs.cpp`):
+  - `joint_pair_direction` (on by default): the strongest axis of a pair is the
+    normal of the plane fitted to the neighbors of both points together (`shape_`,
+    next to `cov_`; closed forms in `src/joint_direction.h`), keeping the
+    eigenvalues of the GICP information matrix. Needs the option and the same
+    `plane_regularization_lambda`, in (0,1), in both maps; otherwise, as in GICP.
+  - `new_surface_path` [m] (0, off, here; the pipelines of `mola_lidar_odometry`
+    set it): pairs whose map point was inserted less than this path ago, without
+    any older point within the same distance, only count by their excess over the
+    others. `insertion_path_` holds the path at the insertion of each slot. It is
+    kept by a change of coordinates and by `compact()`, but not serialized nor
+    copied: those points are never new, nor are those inserted before any
+    `insertObservation()` with a robot pose, the only calls that make the path
+    grow. The negligible weight is a huge covariance for `Censi3D`, which must
+    bound it (`max_pair_sigma`).
   `changeCoordinatesReference()` (all 3 overloads) is shadowed: a global SE(3)
   re-map moves every coordinate, so it applies the transform and then rebuilds
   the index over the *live* slot set (`rebuildIndexInPlace()`), dropping the
@@ -720,10 +794,12 @@ Guard with `#if defined(...)`, never with a version check.
 | `MOLA_KERNEL_VIZ_HAS_CAMERA_ORIENTATION` | `interfaces/VizInterface.h` | `update_viewport_camera()`: look-at, azimuth, elevation and distance of the viewport camera (optional: default returns false) |
 | `MOLA_KERNEL_DATASET_UI_HAS_TIME` | `interfaces/Dataset_UI.h` | `datasetUI_time()`/`datasetUI_total_time()` |
 | `MOLA_KERNEL_DATASET_UI_HAS_ENABLED` | `interfaces/Dataset_UI.h` | `datasetUI_enabled()` |
+| `MOLA_KERNEL_LOCALIZATION_UPDATE_HAS_ENU_POSITION_COV` | `interfaces/LocalizationSourceBase.h` | `LocalizationUpdate::enu_position_cov`: joint ENU position covariance (BridgeROS2 `geo_fix`) |
 | `MOLA_KERNEL_NAVSTATE_FILTER_HAS_GEO_REFERENCE` | `interfaces/NavStateFilter.h` | geo-reference accessor |
 | `MOLA_KERNEL_NAVSTATE_FILTER_HAS_TRANSFORM_FRAME` | `interfaces/NavStateFilter.h` | `transform_frame()` |
 | `MOLA_KERNEL_NAVSTATE_FILTER_HAS_FUSE_POSE_DEFERRED` | `interfaces/NavStateFilter.h` | `fuse_pose_deferred()`: a pose whose covariance is a future |
 | `MOLA_KERNEL_NAVSTATE_FILTER_HAS_RESET_MOTION` | `interfaces/NavStateFilter.h` | `reset_motion()`: a reset that keeps the reference frames (default: `reset()`, enough for an estimator whose `reset()` never redefines them) |
+| `MOLA_KERNEL_HAS_BUSY_STATUS_PROVIDER` | `interfaces/BusyStatusProvider.h` | `BusyStatusProvider` and `utils/OfflineReplay.h` |
 | `MOLA_KERNEL_SHARED_KEYFRAME_MAP_HAS_SNAPSHOT` | `interfaces/SharedKeyframeMap.h` | `keyframe_map_snapshot()`: read access to the keyframes of a central map and their current poses (optional: default returns nothing) |
 | `MOLA_KERNEL_SHARED_KEYFRAME_MAP_HAS_METADATA` | `interfaces/SharedKeyframeMap.h` | `set_keyframe_metadata()`: per-keyframe metadata entries the central map saves with its keyframes (optional: default returns false) |
 | `MOLA_METRIC_MAPS_HAS_INCREMENTAL_POINT_CLOUD` | CMake (PUBLIC) | `IncrementalPointCloud` is functional (always defined now) |
@@ -860,6 +936,7 @@ by design, both needing unset-vs-empty semantics `mrpt::get_env` cannot express:
 |----------|------|---------|----------|---------|
 | `MOLA_MODULES_LIB_PATH` | path list | (unset) | `mola_launcher/src/MolaLauncherApp.cpp` | Extra directories to search for module shared libraries |
 | `MOLA_MODULES_SHARED_PATH` | path list | (unset) | `mola_launcher/src/MolaLauncherApp.cpp` | Extra directories to search for module shared (data) files |
+| `MOLA_OFFLINE_REPLAY` | bool | false | `mola_launcher/src/MolaLauncherApp.cpp` | Offline replay mode of `mola-cli` (same as `--offline-replay`) |
 | `MOLA_INCREMENTAL_MAP_DEBUG_STATS` | bool | false | `mola_metric_maps/src/IncrementalPointCloud.cpp` | Trace live/storage/free-slot counts and the map bbox on every insertion |
 | `MOLA_KEYFRAME_MAP_PROFILE_COV` | bool | false | `mola_metric_maps/src/KeyframePointCloudMap.cpp` | Print profiling stats for per-KF covariance computation |
 | `MOLA_KEYFRAME_MAP_DEBUG_ACTIVE_KFS` | bool | false | `mola_metric_maps/src/KeyframePointCloudMap.cpp` | Trace which keyframes are in the active ICP set |
@@ -872,7 +949,7 @@ by design, both needing unset-vs-empty semantics `mrpt::get_env` cannot express:
 | `MOLA_KEYFRAME_MAP_VIZ_SHOW_COV_DECIMATION` | uint32 | 0 | `mola_metric_maps/src/KeyframePointCloudMap.cpp` | Decimation factor when rendering covariance ellipsoids |
 | `MOLA_LOCALMAP_APPROXIMATE_COV` | bool | (module default) | consumed via YAML, see `KeyframePointCloudMap::TCreationOptions::approximate_cov` | Configures the live local map's approximate-cov2cov path (does not affect a loaded `.mm`, whose flag is read from the file) |
 | `MOLA_MM_COV_DIAG_FILE` | path | (unset) | `mola_metric_maps/src/cov_diagnostics.h` | Append per-matching-call cov-to-cov degeneracy stats to this file: pairing count, how many had an identity (isotropic fallback) covariance on each side, and the 10/50/90 percentiles of the weight's eigenvalue ratio. Costs nothing when unset; computed serially after the parallel matching loop |
-| `MOLA_VOXELSTATSMAP_FILE` | path | (unset) | `mola_metric_maps/src/VoxelStatsMap.cpp` | Append one line per scan inserted into a `VoxelStatsMap`: points, touched, new and total cells, active, plane and Gaussian cells overall, and active and plane cells within 30 m of the robot (`active_30m`, `plane_30m`). Costs nothing when unset |
+| `MOLA_VOXELSTATSMAP_FILE` | path | (unset) | `mola_metric_maps/src/VoxelStatsMap.cpp` | Append one line per scan inserted into a `VoxelStatsMap`: points, touched, new and total cells, active, plane and Gaussian cells overall, active and plane cells within 30 m of the robot (`active_30m`, `plane_30m`), and cells withheld by the low-support policy (`low_dropped`). Costs nothing when unset |
 | `TEST_GENERATE_3D_SCENES` | bool | false | `mola_metric_maps/tests/test-mola_metric_maps_ndt.cpp` | Regenerate reference 3D scene files instead of comparing against them |
 | `MOLA_YAML_VERBOSE` | bool | false | `mola_yaml/src/yaml_helpers.cpp` | Print each external YAML file loaded via `@include`/`@import` |
 
@@ -888,9 +965,12 @@ sibling checkouts).
 
 **Generated pages**: `docs/generate_dataset_pages.py` builds one page per public
 dataset at doc-build time by parsing `mola_lidar_odometry`'s per-dataset shell
-profiles and their wrapper scripts (invocation for GUI and offline CLI, every
+profiles and their wrapper scripts (invocation for GUI and offline CLI, plus GUI
+with `--offline-replay` for the profiles that have both, every
 published setting with the comment that justifies it, the launch file and
 pipeline it selects). They are **not committed** -- edit the profile, not a page.
+Published results for a dataset are written by hand in
+`docs/source/dataset-results/<name>.rst.inc`, shown on its page when present.
 `.github/workflows/check-docs.yml` reconstructs the sibling-repo layout, runs the
 generator and fails the build on structural breakage (missing include, dangling
 reference, unreachable page). Sibling repos call it via `workflow_call` so their
@@ -931,6 +1011,12 @@ also in `:og:image:`. Figures as WebP; social cards as 1200x630 JPG. Never
 overwrite a published file there: add a new name (e.g. `_v2`). Push the image
 before merging the page that uses it.
 
+**Page titles and removed pages**: a page's `<title>` is "<heading> - MOLA"
+(the home page: its heading alone, ignoring `:html_title:`).
+When the heading lacks the words people search for, set an `:html_title:` field
+at the very top of the page (before its label). When removing or renaming a page,
+add its old name to `redirects` in `docs/source/conf.py`.
+
 ## Compatibility gates
 
 Last checked 2026-12-11, against the binary sync of humble, jazzy and lyrical (kilted is EOL), and
@@ -942,3 +1028,4 @@ MRPT is the `mrpt3` release: MRPT 3 is required, so tests against MRPT 2.x versi
 | nanoflann >= 1.11 (CMake `nanoflann_VERSION`, `NANOFLANN_VERSION`, giving the public `MOLA_METRIC_MAPS_HAS_INCREMENTAL_KDTREE_BAKE`) | `mola_metric_maps/CMakeLists.txt`, `IncrementalKDTree.cpp`, `IncrementalPointCloud.cpp`, `apps/mm-ipc-bake-kdtree`, python bindings, tests | nanoflann | 1.11.0 | 2026-07-25 | no: every ROS distro ships it, but the mrpt3 PyPI wheel embeds nanoflann 1.10.1 |
 | `__has_include(<mrpt/ros2bridge/rgbd.h>)` (`MOLA_ROS2BRIDGE_HAS_RGBD`) | `BridgeROS2.cpp`, `mola_input_rosbag2/src/Rosbag2Dataset.cpp` | mrpt_libros_bridge | 4.3.0 | 2026-11-23 | no: humble (4.2.0), jazzy (4.1.0) |
 | `mp2p_icp/NearestCellCapable.h` found in `mp2p_icp_map`'s include directories (CMake, giving the public `MOLA_METRIC_MAPS_HAS_VOXEL_STATS_MAP`) | `mola_metric_maps/CMakeLists.txt` (`VoxelStatsMap` sources and test), `src/register.cpp`, `tests/CMakeLists.txt` | mp2p_icp | unreleased (after 3.3.0) | 2026-12-04 | no: not released yet |
+| `MP2P_ICP_HAS_CELL_RINGS` | `mola_metric_maps/src/VoxelStatsMap.cpp`, `tests/test-mola_metric_maps_voxelstatsmap.cpp` | mp2p_icp | unreleased (after 3.4.0) | 2026-12-22 | no: not released yet |

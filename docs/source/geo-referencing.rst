@@ -90,6 +90,10 @@ and 5 deg): drive a few meters.
   geo-reference (ENU origin latitude/longitude/height, :math:`T_{\text{enu}}^{\text{map}}`, UTM zone).
 - ``state_estimation/geo_pose`` (``geographic_msgs/GeoPoseStamped``): the vehicle pose in latitude, longitude
   and height, with its ENU orientation.
+- ``state_estimation/geo_fix`` (``sensor_msgs/NavSatFix``): the same position with its covariance in ENU
+  (while the geo-reference is estimated, the smoother solves it jointly with the vehicle pose, so it is
+  not inflated far from the ``map`` origin; otherwise, it composes the covariances of the geo-reference and
+  of the pose); map viewers draw it directly.
 - ``state_estimation/pose`` (``nav_msgs/Odometry``): the fused pose in ``map``.
 
 A goal given in latitude/longitude can be converted to the ``map`` frame with the geo-reference
@@ -132,7 +136,8 @@ fell back to float or no-RTK for 1-2 minutes at a time under trees, replays agai
 odometry trajectory gave ~6 cm horizontal error with RTK fixed and ~12 cm median through the outages (where
 the raw fixes were 0.5-2 m off), with ~1 deg heading error, without the AHRS (with it: ~11 and ~27 cm). With
 a consumer (non-RTK) receiver the geo-reference inherits its bias (meters), while the trajectory stays
-locally as accurate as the LiDAR odometry.
+locally as accurate as the LiDAR odometry (a simulated example with numbers:
+:ref:`tutorial-mapless-georef-mvsim`).
 
 |
 
